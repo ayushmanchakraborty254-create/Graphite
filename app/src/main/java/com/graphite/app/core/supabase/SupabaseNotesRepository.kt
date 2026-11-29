@@ -142,6 +142,7 @@ class SupabaseNotesRepository(
                     var resolvedPassword: String? = null
                     var resolvedUpdatedAtMillis: Long? = null
                     var resolvedCreatedAtMillis: Long? = null
+                    var resolvedFolderId: String? = null
                     var resolvedCover = com.graphite.app.data.model.NotebookCover()
                     val resolvedVoiceNotes = mutableListOf<com.graphite.app.core.voice.VoiceClip>()
                     val cleanPreviewLines = mutableListOf<String>()
@@ -164,6 +165,7 @@ class SupabaseNotesRepository(
                                 if (p.startsWith("pwd=")) resolvedPassword = p.removePrefix("pwd=")
                                 if (p.startsWith("updated_millis=")) resolvedUpdatedAtMillis = p.removePrefix("updated_millis=").toLongOrNull()
                                 if (p.startsWith("created_millis=")) resolvedCreatedAtMillis = p.removePrefix("created_millis=").toLongOrNull()
+                                if (p.startsWith("folder_id=")) resolvedFolderId = p.removePrefix("folder_id=")
                                 if (p.startsWith("cov_cat=")) covCat = p.removePrefix("cov_cat=")
                                 if (p.startsWith("cov_col=")) covCol = p.removePrefix("cov_col=").toLongOrNull() ?: 0xFF45A5B5
                                 if (p.startsWith("cov_name=")) covName = p.removePrefix("cov_name=")
@@ -291,7 +293,7 @@ class SupabaseNotesRepository(
                         id = dto.id,
                         userId = dto.userId,
                         title = dto.title,
-                        folderId = dto.folderId,
+                        folderId = (resolvedFolderId ?: dto.folderId).let { if (it.isBlank() || it.equals("my_notes", ignoreCase = true)) "unfiled" else it },
                         updatedAtFormatted = dto.updatedAt ?: "Synced",
                         updatedAtMillis = if (finalUpdatedAtMillis > 0) finalUpdatedAtMillis else System.currentTimeMillis(),
                         createdAtMillis = finalCreatedAtMillis,
@@ -347,6 +349,7 @@ class SupabaseNotesRepository(
                 metaParts.add("locked=${notebook.isLocked}")
                 metaParts.add("updated_millis=${notebook.updatedAtMillis}")
                 metaParts.add("created_millis=${notebook.createdAtMillis}")
+                metaParts.add("folder_id=${notebook.folderId}")
                 if (!notebook.password.isNullOrBlank()) metaParts.add("pwd=${notebook.password}")
                 metaParts.add("cov_cat=${notebook.cover.category}")
                 metaParts.add("cov_col=${notebook.cover.colorHex}")

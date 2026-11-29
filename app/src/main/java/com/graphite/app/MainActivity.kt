@@ -233,6 +233,12 @@ class MainActivity : ComponentActivity() {
                         ) { destination ->
                             when (destination) {
                                 is ActiveDestination.MainTab -> {
+                                    if (destination.tab != NavigationTab.NOTESHELF) {
+                                        BackHandler {
+                                            selectedTab = NavigationTab.NOTESHELF
+                                            currentDestination = ActiveDestination.MainTab(NavigationTab.NOTESHELF)
+                                        }
+                                    }
                                     when (destination.tab) {
                                         NavigationTab.RECENT -> {
                                             ReadingScreen(
@@ -582,6 +588,13 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         GraphiteApplication.instance.appUpdateManager.checkPendingInstall(this)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        try {
+            GraphiteApplication.instance.supabaseSyncManager.triggerAutoSync(debounceMs = 0L)
+        } catch (_: Exception) {}
     }
 
     override fun onNewIntent(intent: Intent) {

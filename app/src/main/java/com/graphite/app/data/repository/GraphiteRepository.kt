@@ -661,6 +661,9 @@ object GraphiteRepository {
             userList[idx] = existing.copy(folderId = targetFolderId, updatedAtMillis = System.currentTimeMillis())
             _notebooks.value = userList.filter { !it.isDeleted }
             saveToDisk()
+            try {
+                com.graphite.app.GraphiteApplication.instance.supabaseSyncManager.triggerAutoSync(debounceMs = 300L)
+            } catch (_: Exception) {}
         }
     }
 
@@ -780,7 +783,8 @@ object GraphiteRepository {
                         }
                     } catch (_: Exception) {}
                 }
-                localMap[remote.id] = remote.copy(userId = currentUid, filePath = initialFilePath)
+                val normalizedFolderId = if (remote.folderId.isBlank() || remote.folderId.equals("my_notes", ignoreCase = true)) "unfiled" else remote.folderId
+                localMap[remote.id] = remote.copy(userId = currentUid, filePath = initialFilePath, folderId = normalizedFolderId)
             } else {
                 // Preserve physical document files if local file exists on disk
                 val hasLocalFile = !local.filePath.isNullOrBlank() && File(local.filePath).exists()
@@ -812,12 +816,14 @@ object GraphiteRepository {
 
                 // Conflict handling: Last-Write-Wins based on timestamps
                 if (remote.updatedAtMillis > local.updatedAtMillis) {
+                    val normalizedFolderId = if (remote.folderId.isBlank() || remote.folderId.equals("my_notes", ignoreCase = true)) "unfiled" else remote.folderId
                     localMap[remote.id] = remote.copy(
                         userId = currentUid,
                         filePath = resolvedFilePath,
                         mimeType = resolvedMimeType,
                         originalFileName = resolvedFileName,
-                        pageCount = resolvedPageCount
+                        pageCount = resolvedPageCount,
+                        folderId = normalizedFolderId
                     )
                 } else if (!hasLocalFile && resolvedFilePath != null) {
                     // Update local file pointer if remote or local storage brought a materialized file
@@ -1001,6 +1007,9 @@ object GraphiteRepository {
         }
         _notebooks.value = userList.filter { !it.isDeleted }
         saveToDisk()
+        try {
+            com.graphite.app.GraphiteApplication.instance.supabaseSyncManager.triggerAutoSync(debounceMs = 300L)
+        } catch (_: Exception) {}
     }
 
     fun moveAndRenameNoteToFolder(folderId: String, noteToMoveId: String, newTitle: String) {
@@ -1012,6 +1021,9 @@ object GraphiteRepository {
         }
         _notebooks.value = userList.filter { !it.isDeleted }
         saveToDisk()
+        try {
+            com.graphite.app.GraphiteApplication.instance.supabaseSyncManager.triggerAutoSync(debounceMs = 300L)
+        } catch (_: Exception) {}
     }
 
     fun updateFolder(folderId: String, newName: String? = null, newColorHex: Long? = null, newParentId: String? = null) {

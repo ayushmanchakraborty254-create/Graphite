@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
@@ -652,6 +653,52 @@ fun NoteshelfScreen(
     } else emptyList()
 
     val hasFoldersToShow = foldersToShow.isNotEmpty()
+
+    var lastBackPressTime by remember { mutableLongStateOf(0L) }
+
+    // Multi-purpose hierarchical Back gesture handling + double-click to exit
+    BackHandler {
+        when {
+            // 1. If mobile sidebar drawer is open, close it
+            sidebarVisible && !isTablet -> {
+                sidebarVisible = false
+            }
+            // 2. If multi-selection mode is active, dismiss selection
+            isSelectionMode -> {
+                selectedNotebookIds = emptySet()
+                selectedFolderIds = emptySet()
+            }
+            // 3. If search query is non-empty, clear search
+            searchQuery.isNotBlank() -> {
+                searchQuery = ""
+            }
+            // 4. If inside a nested folder, navigate up to parent folder or All Notes
+            isInsideFolder && activeFolder != null -> {
+                val parentFolder = if (activeFolder.parentId != null) {
+                    folders.find { it.id == activeFolder.parentId }
+                } else null
+                selectedCategory = parentFolder?.id ?: "All Notes"
+            }
+            // 5. If on another filter/tag (e.g. Starred, Trash, Photos, Recordings, Bookmarks), return to All Notes
+            selectedCategory != "All Notes" -> {
+                selectedCategory = "All Notes"
+            }
+            // 6. At root "All Notes": Double-click back to exit app
+            else -> {
+                val now = System.currentTimeMillis()
+                if (now - lastBackPressTime < 2000L) {
+                    // Double clicked within 2s -> Trigger session sync & exit
+                    try {
+                        com.graphite.app.GraphiteApplication.instance.supabaseSyncManager.triggerAutoSync(debounceMs = 0L)
+                    } catch (_: Exception) {}
+                    (context as? android.app.Activity)?.finish()
+                } else {
+                    lastBackPressTime = now
+                    Toast.makeText(context, "Press back again to exit", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
 
     val moveNoteInCustomOrder: (String, Int) -> Unit = { noteId, delta ->
         val allIds = sortedNotebooks.map { it.id }
@@ -1846,10 +1893,12 @@ fun NoteshelfScreen(
                                     }
                                 },
                                 onDragEnd = {
-                                    if (isHoveredOnAllNotes) {
-                                        handleDropOnAllNotes()
-                                    } else if (hoveredFolderId != null && draggedNotebook != null) {
-                                        handleDropOnFolder(hoveredFolderId!!)
+                                    if (totalDragDistance >= 40f) {
+                                        if (isHoveredOnAllNotes) {
+                                            handleDropOnAllNotes()
+                                        } else if (hoveredFolderId != null && draggedNotebook != null) {
+                                            handleDropOnFolder(hoveredFolderId!!)
+                                        }
                                     }
                                     isDraggingNote = false
                                     draggedNotebook = null
@@ -1946,10 +1995,12 @@ fun NoteshelfScreen(
                                         }
                                     },
                                     onDragEnd = {
-                                        if (isHoveredOnAllNotes) {
-                                            handleDropOnAllNotes()
-                                        } else if (hoveredFolderId != null && draggedFolder != null) {
-                                            handleDropFolderOnFolder(hoveredFolderId!!)
+                                        if (totalDragDistance >= 40f) {
+                                            if (isHoveredOnAllNotes) {
+                                                handleDropOnAllNotes()
+                                            } else if (hoveredFolderId != null && draggedFolder != null) {
+                                                handleDropFolderOnFolder(hoveredFolderId!!)
+                                            }
                                         }
                                         isDraggingFolder = false
                                         draggedFolder = null
@@ -2018,10 +2069,12 @@ fun NoteshelfScreen(
                                     }
                                 },
                                 onDragEnd = {
-                                    if (isHoveredOnAllNotes) {
-                                        handleDropOnAllNotes()
-                                    } else if (hoveredFolderId != null && draggedNotebook != null) {
-                                        handleDropOnFolder(hoveredFolderId!!)
+                                    if (totalDragDistance >= 40f) {
+                                        if (isHoveredOnAllNotes) {
+                                            handleDropOnAllNotes()
+                                        } else if (hoveredFolderId != null && draggedNotebook != null) {
+                                            handleDropOnFolder(hoveredFolderId!!)
+                                        }
                                     }
                                     isDraggingNote = false
                                     draggedNotebook = null
@@ -3688,9 +3741,9 @@ private fun Modifier.notebookTapDragModifier(
 
         val immediateDragAllowed = isSelectionMode && isSelected && onDragStart != null
 
-        // Phase 1: Wait for 350ms hold, tap release, or scroll movement
+        // Phase 1: Wait for 320ms hold, tap release, or scroll movement
         try {
-            withTimeout(longPressTimeout) {
+            withTimeout(320L) {
                 while (true) {
                     val event = awaitPointerEvent()
                     val change = event.changes.firstOrNull { it.id == pointerId } ?: break
@@ -3707,18 +3760,10 @@ private fun Modifier.notebookTapDragModifier(
 
                     val distance = (change.position - startPos).getDistance()
                     if (distance > touchSlop) {
-                        if (immediateDragAllowed) {
-                            isLongPressActive = true
-                            isDragging = true
-                            change.consume()
-                            val rootStart = getRootPosition() + change.position
-                            onDragStart.invoke(rootStart)
-                            return@withTimeout
-                        } else {
-                            // User swiped or moved finger before timeout -> SCROLL!
-                            // Do NOT consume pointer, yield immediately so list/grid scrolls smoothly.
-                            return@withTimeout
-                        }
+                        // User swiped or moved finger before timeout -> SCROLL!
+                        // Do NOT consume pointer, yield immediately so list/grid scrolls smoothly.
+                        // NEVER initiate drag on a fast scroll gesture, even if notes are selected!
+                        return@withTimeout
                     }
                 }
             }
@@ -3726,7 +3771,7 @@ private fun Modifier.notebookTapDragModifier(
             // Held stationary for timeout!
             isLongPressActive = true
             down.consume()
-            if (!immediateDragAllowed) {
+            if (!isSelectionMode) {
                 onLongClick()
             }
         }

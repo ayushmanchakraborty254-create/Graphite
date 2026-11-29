@@ -165,7 +165,9 @@ class SupabaseSyncManager(
                 } else if (remote.isDeleted) {
                     false // Never re-upload if cloud already has a deletion tombstone
                 } else {
-                    local.updatedAtMillis > remote.updatedAtMillis || (local.mimeType != null && remote.mimeType == null)
+                    local.updatedAtMillis > remote.updatedAtMillis ||
+                    (local.mimeType != null && remote.mimeType == null) ||
+                    (local.folderId != remote.folderId && local.updatedAtMillis >= remote.updatedAtMillis)
                 }
             }
 
