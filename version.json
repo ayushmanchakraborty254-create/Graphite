@@ -1,8 +1,8 @@
 {
   "versionCode": 111,
   "versionName": "1.0.0",
-  "commitSha": "54c52a4",
+  "commitSha": "3f02172",
   "commitMessage": "fix: bulk drag scroll conflict, back gesture hierarchy, double-click exit, and folder destination cloud sync",
-  "buildDate": "2026-11-29 04:45 UTC",
+  "buildDate": "2026-11-29 04:51 UTC",
   "downloadUrl": "https://github.com/ayushmanchakraborty254-create/Graphite/releases/download/latest/Graphite-v1.0.0.apk"
 }
