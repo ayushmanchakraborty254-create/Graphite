@@ -41,11 +41,58 @@ class G2SquircleCornerShape(
         layoutDirection: androidx.compose.ui.unit.LayoutDirection,
         density: Density
     ): androidx.compose.ui.graphics.Outline {
+        val w = size.width
+        val h = size.height
+        if (!w.isFinite() || !h.isFinite() || w <= 0.5f || h <= 0.5f) {
+            val safeW = if (w.isFinite()) w.coerceAtLeast(0f) else 0f
+            val safeH = if (h.isFinite()) h.coerceAtLeast(0f) else 0f
+            return androidx.compose.ui.graphics.Outline.Rectangle(
+                androidx.compose.ui.geometry.Rect(0f, 0f, safeW, safeH)
+            )
+        }
+
         val rPx = with(density) { cornerRadius.toPx() }
+        val maxHalf = min(w, h) / 2f
+        val safeR = if (rPx.isFinite()) rPx.coerceIn(0f, maxHalf) else 0f
+        if (safeR <= 0.5f) {
+            return androidx.compose.ui.graphics.Outline.Rectangle(
+                androidx.compose.ui.geometry.Rect(0f, 0f, w, h)
+            )
+        }
+
         val path = Path()
-        buildG2SquirclePath(path, size, rPx, smoothing)
+        buildG2SquirclePath(path, size, safeR, smoothing)
+        val bounds = path.getBounds()
+        val hasValidBounds = bounds.width.isFinite() && bounds.height.isFinite() &&
+            bounds.width > 0.5f && bounds.height > 0.5f
+        if (!hasValidBounds || !path.isConvex) {
+            return androidx.compose.ui.graphics.Outline.Rounded(
+                androidx.compose.ui.geometry.RoundRect(
+                    left = 0f,
+                    top = 0f,
+                    right = w,
+                    bottom = h,
+                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(safeR, safeR)
+                )
+            )
+        }
         return androidx.compose.ui.graphics.Outline.Generic(path)
     }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is G2SquircleCornerShape) return false
+        return cornerRadius == other.cornerRadius && smoothing == other.smoothing
+    }
+
+    override fun hashCode(): Int {
+        var result = cornerRadius.hashCode()
+        result = 31 * result + smoothing.hashCode()
+        return result
+    }
+
+    override fun toString(): String =
+        "G2SquircleCornerShape(cornerRadius=$cornerRadius, smoothing=$smoothing)"
 }
 
 private fun buildG2SquirclePath(
@@ -56,10 +103,10 @@ private fun buildG2SquirclePath(
 ) {
     val w = size.width
     val h = size.height
-    if (w <= 0f || h <= 0f) return
+    if (!w.isFinite() || !h.isFinite() || w <= 0f || h <= 0f) return
 
     val maxHalf = min(w, h) / 2f
-    val r = cornerRadiusPx.coerceIn(0f, maxHalf)
+    val r = if (cornerRadiusPx.isFinite()) cornerRadiusPx.coerceIn(0f, maxHalf) else 0f
     if (r <= 0.5f) {
         path.moveTo(0f, 0f)
         path.lineTo(w, 0f)
@@ -73,15 +120,16 @@ private fun buildG2SquirclePath(
     val extFactor = 1.0f + smoothing.coerceIn(0f, 1f) * 0.6f // 1.6f at default 0.6 smoothing
     val l = min(r * extFactor, maxHalf)
     val scale = l / (r * extFactor).coerceAtLeast(0.001f)
-    val d = (r * 0.25f) * scale
-    val c = 2f * d
+    // Strictly convex dual-cubic handles (c > 2*d avoids collinear 45-deg precision flips in Skia isConvex)
+    val d = (r * 0.23f) * scale
+    val c = (r * 0.50f) * scale
     val p1Offset = l - (l - c) * 0.55f
 
     // Start on top edge after top-left corner exit
     path.moveTo(l, 0f)
 
     // Top straight edge -> Top-Right corner
-    path.lineTo(w - l, 0f)
+    if (w > 2f * l) path.lineTo(w - l, 0f)
     path.cubicTo(
         w - p1Offset, 0f,
         w - c, 0f,
@@ -94,7 +142,7 @@ private fun buildG2SquirclePath(
     )
 
     // Right straight edge -> Bottom-Right corner
-    path.lineTo(w, h - l)
+    if (h > 2f * l) path.lineTo(w, h - l)
     path.cubicTo(
         w, h - p1Offset,
         w, h - c,
@@ -107,7 +155,7 @@ private fun buildG2SquirclePath(
     )
 
     // Bottom straight edge -> Bottom-Left corner
-    path.lineTo(l, h)
+    if (w > 2f * l) path.lineTo(l, h)
     path.cubicTo(
         p1Offset, h,
         c, h,
@@ -120,7 +168,7 @@ private fun buildG2SquirclePath(
     )
 
     // Left straight edge -> Top-Left corner
-    path.lineTo(0f, l)
+    if (h > 2f * l) path.lineTo(0f, l)
     path.cubicTo(
         0f, p1Offset,
         0f, c,

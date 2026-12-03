@@ -62,9 +62,8 @@ fun GraphiteFloatingNavDropdown(
             shape = bubbleShape,
             color = Color(0xFF141418).copy(alpha = 0.88f),
             border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
-            modifier = Modifier
-                .size(width = 56.dp, height = 44.dp)
-                .shadow(10.dp, bubbleShape)
+            shadowElevation = 8.dp,
+            modifier = Modifier.size(width = 56.dp, height = 44.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxSize().padding(horizontal = 6.dp),

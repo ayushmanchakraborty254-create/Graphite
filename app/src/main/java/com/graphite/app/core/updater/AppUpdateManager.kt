@@ -598,7 +598,8 @@ class AppUpdateManager(
                     _updateState.value = UpdateState.Idle
                     withContext(Dispatchers.Main) { onComplete(false) }
                 }
-            } catch (e: Exception) {
+            } catch (t: Throwable) {
+                if (t is kotlinx.coroutines.CancellationException) throw t
                 _updateState.value = UpdateState.Idle
                 withContext(Dispatchers.Main) { onComplete(false) }
             }
@@ -624,7 +625,7 @@ class AppUpdateManager(
                         return url
                     }
                 }
-            } catch (_: Exception) {}
+            } catch (_: Throwable) {}
         }
         return null
     }
