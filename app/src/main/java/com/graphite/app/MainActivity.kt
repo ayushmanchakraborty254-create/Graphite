@@ -7,13 +7,15 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
-import com.graphite.app.core.navigation.GraphiteBottomNavBar
+import com.graphite.app.core.navigation.GraphiteFloatingNavDropdown
 import com.graphite.app.core.navigation.NavigationTab
 import com.graphite.app.core.theme.GraphiteBlack
 import com.graphite.app.core.theme.GraphiteTheme
@@ -210,17 +212,7 @@ class MainActivity : ComponentActivity() {
                 Scaffold(
                     modifier = Modifier.fillMaxSize(),
                     containerColor = GraphiteBlack,
-                    bottomBar = {
-                        if (isRootTab) {
-                            GraphiteBottomNavBar(
-                                selectedTab = selectedTab,
-                                onTabSelected = { tab ->
-                                    selectedTab = tab
-                                    currentDestination = ActiveDestination.MainTab(tab)
-                                }
-                            )
-                        }
-                    }
+                    contentWindowInsets = WindowInsets(0, 0, 0, 0)
                 ) { innerPadding ->
                     Box(
                         modifier = Modifier
@@ -578,6 +570,20 @@ class MainActivity : ComponentActivity() {
                                     )
                                 }
                             }
+                        }
+
+                        if (isRootTab) {
+                            GraphiteFloatingNavDropdown(
+                                selectedTab = selectedTab,
+                                onTabSelected = { tab ->
+                                    selectedTab = tab
+                                    currentDestination = ActiveDestination.MainTab(tab)
+                                },
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .navigationBarsPadding()
+                                    .padding(end = 22.dp, bottom = 14.dp)
+                            )
                         }
                     }
                 }

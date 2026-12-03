@@ -1028,7 +1028,7 @@ fun NoteshelfScreen(
                 modifier = Modifier
                     .then(if (isTablet) Modifier.weight(1f) else Modifier.fillMaxWidth())
                     .fillMaxHeight()
-                    .padding(horizontal = if (isTablet) 18.dp else 14.dp, vertical = 12.dp)
+                    .padding(start = if (isTablet) 18.dp else 14.dp, end = if (isTablet) 18.dp else 14.dp, top = 2.dp, bottom = 4.dp)
             ) {
             val totalSelected = selectedNotebookIds.size + selectedFolderIds.size
             if (totalSelected > 0) {
@@ -1160,7 +1160,7 @@ fun NoteshelfScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 16.dp, bottom = 12.dp),
+                        .padding(top = 4.dp, bottom = 8.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -1478,51 +1478,6 @@ fun NoteshelfScreen(
                 }
             }
 
-            // Quick Creation Action Cards Row (Quick Note, Notebook, Voice Note)
-            if (selectedCategory != "Templates" && selectedCategory != "Trash") {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 20.dp),
-                    horizontalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    QuickActionCard(
-                        title = "Quick Note",
-                        icon = Icons.Default.NoteAlt,
-                        iconTint = Color(0xFFFFD54F),
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            if (!hasActiveSession) {
-                                pendingAccountAction = "create a quick note"
-                                showAccountRequiredDialog = true
-                            } else {
-                                val quickNote = GraphiteRepository.createNotebook(
-                                    title = "Quick Note",
-                                    mimeType = "text/keep",
-                                    initialPreviewLines = listOf("Tap to start typing your note..."),
-                                    cover = NotebookCover(category = "NONE")
-                                )
-                                onOpenNotebook(quickNote.id)
-                            }
-                        }
-                    )
-                    QuickActionCard(
-                        title = "New Notebook",
-                        icon = Icons.Default.Book,
-                        iconTint = Color(0xFF81C784),
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            if (!hasActiveSession) {
-                                pendingAccountAction = "create a notebook"
-                                showAccountRequiredDialog = true
-                            } else {
-                                showCreationOptionsSheet = true
-                            }
-                        }
-                    )
-                }
-            }
-
             if (selectedCategory == "Trash") {
                 Row(
                     modifier = Modifier
@@ -1825,7 +1780,7 @@ fun NoteshelfScreen(
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
-                        contentPadding = PaddingValues(bottom = 24.dp)
+                        contentPadding = PaddingValues(bottom = 136.dp)
                     ) {
                         if (hasFoldersToShow) {
                             items(foldersToShow, key = { "folder_list_${it.id}" }) { folder ->
@@ -1948,7 +1903,7 @@ fun NoteshelfScreen(
                         modifier = Modifier.fillMaxSize(),
                         horizontalArrangement = Arrangement.spacedBy(16.dp),
                         verticalArrangement = Arrangement.spacedBy(18.dp),
-                        contentPadding = PaddingValues(bottom = 24.dp)
+                        contentPadding = PaddingValues(bottom = 136.dp)
                     ) {
                         if (hasFoldersToShow) {
                             items(foldersToShow, key = { "folder_${it.id}" }) { folder ->
@@ -2350,7 +2305,7 @@ fun NoteshelfScreen(
                 }
             }
         }
-        // Orange Circular (+) FAB matching PDF Page 9
+        // Orange Circular (+) FAB stacked cleanly above the collapsed Navigation dropdown button
         FloatingActionButton(
             onClick = { showCreationOptionsSheet = true },
             containerColor = GraphiteOrange,
@@ -2358,7 +2313,8 @@ fun NoteshelfScreen(
             shape = CircleShape,
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .padding(24.dp)
+                .navigationBarsPadding()
+                .padding(end = 22.dp, bottom = 72.dp)
                 .size(56.dp)
                 .shadow(8.dp, CircleShape)
         ) {
@@ -2373,7 +2329,8 @@ fun NoteshelfScreen(
             hostState = snackbarHostState,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(bottom = 76.dp),
+                .navigationBarsPadding()
+                .padding(bottom = 132.dp),
             snackbar = { data ->
                 Snackbar(
                     snackbarData = data,
@@ -2647,6 +2604,36 @@ fun NoteshelfScreen(
                             .clip(RoundedCornerShape(8.dp))
                             .clickable {
                                 showCreationOptionsSheet = false
+                                if (!hasActiveSession) {
+                                    pendingAccountAction = "create a quick note"
+                                    showAccountRequiredDialog = true
+                                } else {
+                                    val quickNote = GraphiteRepository.createNotebook(
+                                        title = "Quick Note",
+                                        mimeType = "text/keep",
+                                        initialPreviewLines = listOf("Tap to start typing your note..."),
+                                        cover = NotebookCover(category = "NONE")
+                                    )
+                                    onOpenNotebook(quickNote.id)
+                                }
+                            }
+                            .padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.NoteAlt, contentDescription = null, tint = Color(0xFFFFD54F), modifier = Modifier.size(22.dp))
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column {
+                            Text("Quick Note", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                            Text("Instant note with typing, checklists & markdown", color = Color.Gray, fontSize = 11.sp)
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                showCreationOptionsSheet = false
                                 showNewNotebookDialog = true
                             }
                             .padding(12.dp),
@@ -2655,35 +2642,8 @@ fun NoteshelfScreen(
                         Icon(Icons.Default.Book, contentDescription = null, tint = Color(0xFF81C784), modifier = Modifier.size(22.dp))
                         Spacer(modifier = Modifier.width(14.dp))
                         Column {
-                            Text("Handwritten Notebook", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                            Text("New Notebook", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                             Text("Stylus canvas with custom cover & paper templates", color = Color.Gray, fontSize = 11.sp)
-                        }
-                    }
-
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable {
-                                showCreationOptionsSheet = false
-                                val count = notebooks.count { it.mimeType == "text/keep" } + 1
-                                val textNote = GraphiteRepository.createNotebook(
-                                    title = "Text Note $count",
-                                    mimeType = "text/keep",
-                                    initialPreviewLines = listOf("Tap to start typing your note..."),
-                                    cover = NotebookCover(category = "NONE")
-                                )
-                                onOpenNotebook(textNote.id)
-                            }
-                            .padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(Icons.Default.Notes, contentDescription = null, tint = Color(0xFFFFD54F), modifier = Modifier.size(22.dp))
-                        Spacer(modifier = Modifier.width(14.dp))
-                        Column {
-                            Text("Text Note", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                            Text("Rich text, checklists & typed markdown note", color = Color.Gray, fontSize = 11.sp)
                         }
                     }
 

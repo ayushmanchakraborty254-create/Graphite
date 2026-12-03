@@ -14,7 +14,10 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import com.graphite.app.core.theme.G2SquircleCornerShape
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -242,6 +245,14 @@ fun CanvasEditorScreen(
     var showQuickDocSwitcher by remember { mutableStateOf(false) }
     var showMobilePalette by remember { mutableStateOf(false) }
     var isSplitPaletteExpanded by remember { mutableStateOf(false) }
+    var isMiddleToolboxCollapsed by remember { mutableStateOf(false) }
+
+    // Unified Editor Bubble Styling (G2 Squircle + Translucent Black Tint)
+    val bubbleSquircle = remember { G2SquircleCornerShape(18.dp) }
+    val chipSquircle = remember { G2SquircleCornerShape(10.dp) }
+    val capsuleSquircle = remember { G2SquircleCornerShape(16.dp) }
+    val bubbleTint = Color(0xFF0A0A0D).copy(alpha = 0.68f)
+    val bubbleBorder = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f))
 
     // Sub-dialogs
     var showTemplateDialog by remember { mutableStateOf(false) }
@@ -852,7 +863,6 @@ fun CanvasEditorScreen(
         modifier = modifier
             .fillMaxSize()
             .background(Color(0xFF0D0D0D))
-            .statusBarsPadding()
     ) {
         // ==========================================
         // 1. CONTINUOUS MULTI-PAGE DOCUMENT VIEWPORT
@@ -1068,12 +1078,10 @@ fun CanvasEditorScreen(
             LazyColumn(
                 state = listState,
                 userScrollEnabled = false,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(top = 58.dp, bottom = 16.dp),
+                modifier = Modifier.fillMaxSize(),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                contentPadding = PaddingValues(top = 72.dp, bottom = 24.dp, start = 12.dp, end = 12.dp)
             ) {
                 items(count = totalPages, key = { it }) { pageIdx ->
                     // Centering wrapper row to guarantee page sheet remains centered across full width
@@ -2014,14 +2022,15 @@ fun CanvasEditorScreen(
     }
 
             // Floating Zoom Control Pill (Bottom Right)
-            Card(
+            Surface(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
+                    .navigationBarsPadding()
                     .padding(end = 16.dp, bottom = if (isTablet) 24.dp else 84.dp)
-                    .shadow(6.dp, RoundedCornerShape(20.dp)),
-                shape = RoundedCornerShape(20.dp),
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF1E1E22).copy(alpha = 0.92f)),
-                border = BorderStroke(1.dp, Color(0xFF2E2E34))
+                    .shadow(6.dp, bubbleSquircle),
+                shape = bubbleSquircle,
+                color = bubbleTint,
+                border = bubbleBorder
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
@@ -2066,24 +2075,26 @@ fun CanvasEditorScreen(
         // 2. TOP FLOATING APP BAR & STUDIO TOOL DOCK
         // ==========================================
         if (isTablet) {
-            // TABLET: 3-Pill Wide Floating Layout
-            Row(
+            // TABLET: 3-Bubble Edge-to-Edge Floating Layout with G2 Squircles & Translucent Tint
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.Top
+                    .statusBarsPadding()
+                    .padding(horizontal = 14.dp, vertical = 10.dp)
             ) {
-                // GROUP A: Top-Left Pill (<, ⊞, ↶) & Page Chip (1 of N)
-                Column(horizontalAlignment = Alignment.Start) {
-                    Card(
-                        shape = RoundedCornerShape(12.dp),
-                        colors = CardDefaults.cardColors(containerColor = Color(0xFF1E1E1E).copy(alpha = 0.95f)),
-                        border = BorderStroke(1.dp, Color(0xFF2C2C2E)),
-                        modifier = Modifier.shadow(4.dp, RoundedCornerShape(12.dp))
+                // GROUP A: Top-Left Squircle Bubble (<, ⊞, ↶) & Page Chip (1 of N)
+                Column(
+                    horizontalAlignment = Alignment.Start,
+                    modifier = Modifier.align(Alignment.TopStart)
+                ) {
+                    Surface(
+                        shape = bubbleSquircle,
+                        color = bubbleTint,
+                        border = bubbleBorder,
+                        modifier = Modifier.shadow(6.dp, bubbleSquircle)
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             IconButton(onClick = onNavigateBack, modifier = Modifier.size(34.dp)) {
@@ -2126,7 +2137,7 @@ fun CanvasEditorScreen(
                                 Icon(
                                     imageVector = Icons.AutoMirrored.Filled.Undo,
                                     contentDescription = "Undo",
-                                    tint = if (uiState.canUndo) Color.White else Color(0xFF555555),
+                                    tint = if (uiState.canUndo) Color.White else Color(0xFF666666),
                                     modifier = Modifier.size(18.dp)
                                 )
                             }
@@ -2134,113 +2145,191 @@ fun CanvasEditorScreen(
                     }
 
                     // Page indicator chip (e.g. "1 of 25")
-                    Card(
-                        shape = RoundedCornerShape(6.dp),
-                        colors = CardDefaults.cardColors(containerColor = Color(0xFF1E1E1E).copy(alpha = 0.95f)),
-                        border = BorderStroke(1.dp, Color(0xFF2C2C2E)),
-                        modifier = Modifier.padding(top = 4.dp)
+                    Surface(
+                        shape = chipSquircle,
+                        color = bubbleTint,
+                        border = bubbleBorder,
+                        modifier = Modifier.padding(top = 5.dp)
                     ) {
                         Text(
                             text = "${currentPageIndex + 1} of $totalPages",
-                            color = Color(0xFFCCCCCC),
+                            color = Color(0xFFDDDDDD),
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
                         )
                     }
                 }
 
-                // GROUP B: Top-Center Floating Toolbar Pill
+                // GROUP B: Top-Center Dynamic Island Collapsible Studio Toolbox Bubble
                 AnimatedVisibility(
                     visible = !isReadOnlyMode,
                     enter = fadeIn() + expandVertically(),
-                    exit = fadeOut() + shrinkVertically()
+                    exit = fadeOut() + shrinkVertically(),
+                    modifier = Modifier.align(Alignment.TopCenter)
                 ) {
+                    val activeToolIcon: ImageVector = when (selectedStudioTool) {
+                        StudioTool.PEN -> Icons.Default.Create
+                        StudioTool.HIGHLIGHTER -> Icons.Default.Brush
+                        StudioTool.ERASER -> Icons.Default.AutoFixHigh
+                        StudioTool.LASSO -> Icons.Default.HighlightAlt
+                        StudioTool.SHAPE -> Icons.Default.Category
+                        StudioTool.PRESENT -> Icons.Default.Adjust
+                        StudioTool.TEXT -> Icons.Default.TextFields
+                    }
+
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Card(
-                            shape = RoundedCornerShape(16.dp),
-                            colors = CardDefaults.cardColors(containerColor = Color(0xFF1E1E1E).copy(alpha = 0.95f)),
-                            border = BorderStroke(1.dp, Color(0xFF2C2C2E)),
-                            modifier = Modifier.shadow(8.dp, RoundedCornerShape(16.dp))
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                FloatingToolButton(
-                                    icon = Icons.Default.Create,
-                                    isSelected = selectedStudioTool == StudioTool.PEN,
-                                    hasSubOptions = true,
-                                    onClick = {
-                                        selectedStudioTool = StudioTool.PEN
-                                        workspaceViewModel.selectTool(InkToolType.PEN)
+                        AnimatedContent(
+                            targetState = isMiddleToolboxCollapsed,
+                            transitionSpec = {
+                                (fadeIn(animationSpec = spring(stiffness = Spring.StiffnessMediumLow)) +
+                                        scaleIn(initialScale = 0.7f, animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium)))
+                                    .togetherWith(
+                                        fadeOut(animationSpec = spring(stiffness = Spring.StiffnessMedium)) +
+                                                scaleOut(targetScale = 0.7f)
+                                    )
+                                    .using(
+                                        SizeTransform(
+                                            clip = false,
+                                            sizeAnimationSpec = { _, _ ->
+                                                spring(dampingRatio = 0.76f, stiffness = Spring.StiffnessMediumLow)
+                                            }
+                                        )
+                                    )
+                            },
+                            label = "dynamicIslandMiddleToolbox"
+                        ) { collapsed ->
+                            if (collapsed) {
+                                // Dynamic Island Compact Center Circle
+                                Surface(
+                                    onClick = { isMiddleToolboxCollapsed = false },
+                                    shape = CircleShape,
+                                    color = bubbleTint,
+                                    border = BorderStroke(1.dp, Color(0xFF00BCD4).copy(alpha = 0.45f)),
+                                    modifier = Modifier
+                                        .size(42.dp)
+                                        .shadow(10.dp, CircleShape)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = activeToolIcon,
+                                            contentDescription = "Expand Toolbar",
+                                            tint = Color(0xFF00BCD4),
+                                            modifier = Modifier.size(19.dp)
+                                        )
                                     }
-                                )
-                                FloatingToolButton(
-                                    icon = Icons.Default.Brush,
-                                    isSelected = selectedStudioTool == StudioTool.HIGHLIGHTER,
-                                    onClick = {
-                                        selectedStudioTool = StudioTool.HIGHLIGHTER
-                                        workspaceViewModel.selectTool(InkToolType.PEN)
-                                    }
-                                )
-                                FloatingToolButton(
-                                    icon = Icons.Default.AutoFixHigh,
-                                    isSelected = selectedStudioTool == StudioTool.ERASER,
-                                    onClick = {
-                                        selectedStudioTool = StudioTool.ERASER
-                                        workspaceViewModel.selectTool(InkToolType.ERASER)
-                                    }
-                                )
-                                FloatingToolButton(
-                                    icon = Icons.Default.HighlightAlt,
-                                    isSelected = selectedStudioTool == StudioTool.LASSO,
-                                    onClick = {
-                                        selectedStudioTool = StudioTool.LASSO
-                                        Toast.makeText(context, "Lasso active: draw a loop around strokes to select", Toast.LENGTH_SHORT).show()
-                                    }
-                                )
-                                FloatingToolButton(
-                                    icon = Icons.Default.Category,
-                                    isSelected = selectedStudioTool == StudioTool.SHAPE,
-                                    onClick = {
-                                        selectedStudioTool = if (selectedStudioTool == StudioTool.SHAPE) StudioTool.PEN else StudioTool.SHAPE
-                                    }
-                                )
-                                FloatingToolButton(
-                                    icon = Icons.Default.Adjust,
-                                    isSelected = selectedStudioTool == StudioTool.PRESENT,
-                                    onClick = {
-                                        selectedStudioTool = if (selectedStudioTool == StudioTool.PRESENT) StudioTool.PEN else StudioTool.PRESENT
-                                        if (selectedStudioTool == StudioTool.PRESENT) {
-                                            Toast.makeText(context, "Laser Presenter active (Neon glow)", Toast.LENGTH_SHORT).show()
+                                }
+                            } else {
+                                Surface(
+                                    shape = bubbleSquircle,
+                                    color = bubbleTint,
+                                    border = bubbleBorder,
+                                    modifier = Modifier.shadow(8.dp, bubbleSquircle)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        FloatingToolButton(
+                                            icon = Icons.Default.Create,
+                                            isSelected = selectedStudioTool == StudioTool.PEN,
+                                            hasSubOptions = true,
+                                            onClick = {
+                                                selectedStudioTool = StudioTool.PEN
+                                                workspaceViewModel.selectTool(InkToolType.PEN)
+                                            }
+                                        )
+                                        FloatingToolButton(
+                                            icon = Icons.Default.Brush,
+                                            isSelected = selectedStudioTool == StudioTool.HIGHLIGHTER,
+                                            onClick = {
+                                                selectedStudioTool = StudioTool.HIGHLIGHTER
+                                                workspaceViewModel.selectTool(InkToolType.PEN)
+                                            }
+                                        )
+                                        FloatingToolButton(
+                                            icon = Icons.Default.AutoFixHigh,
+                                            isSelected = selectedStudioTool == StudioTool.ERASER,
+                                            onClick = {
+                                                selectedStudioTool = StudioTool.ERASER
+                                                workspaceViewModel.selectTool(InkToolType.ERASER)
+                                            }
+                                        )
+                                        FloatingToolButton(
+                                            icon = Icons.Default.HighlightAlt,
+                                            isSelected = selectedStudioTool == StudioTool.LASSO,
+                                            onClick = {
+                                                selectedStudioTool = StudioTool.LASSO
+                                                Toast.makeText(context, "Lasso active: draw a loop around strokes to select", Toast.LENGTH_SHORT).show()
+                                            }
+                                        )
+                                        FloatingToolButton(
+                                            icon = Icons.Default.Category,
+                                            isSelected = selectedStudioTool == StudioTool.SHAPE,
+                                            onClick = {
+                                                selectedStudioTool = if (selectedStudioTool == StudioTool.SHAPE) StudioTool.PEN else StudioTool.SHAPE
+                                            }
+                                        )
+                                        FloatingToolButton(
+                                            icon = Icons.Default.Adjust,
+                                            isSelected = selectedStudioTool == StudioTool.PRESENT,
+                                            onClick = {
+                                                selectedStudioTool = if (selectedStudioTool == StudioTool.PRESENT) StudioTool.PEN else StudioTool.PRESENT
+                                                if (selectedStudioTool == StudioTool.PRESENT) {
+                                                    Toast.makeText(context, "Laser Presenter active (Neon glow)", Toast.LENGTH_SHORT).show()
+                                                }
+                                            }
+                                        )
+                                        FloatingToolButton(
+                                            icon = Icons.Default.TextFields,
+                                            isSelected = selectedStudioTool == StudioTool.TEXT,
+                                            onClick = {
+                                                selectedStudioTool = if (selectedStudioTool == StudioTool.TEXT) StudioTool.PEN else StudioTool.TEXT
+                                                if (selectedStudioTool == StudioTool.TEXT) {
+                                                    Toast.makeText(context, "Text tool active: tap on page or type below", Toast.LENGTH_SHORT).show()
+                                                }
+                                            }
+                                        )
+                                        FloatingToolButton(
+                                            icon = Icons.Default.Spellcheck,
+                                            isSelected = false,
+                                            onClick = {
+                                                convertHandwritingToText(currentPageIndex)
+                                            }
+                                        )
+
+                                        Box(
+                                            modifier = Modifier
+                                                .width(1.dp)
+                                                .height(18.dp)
+                                                .background(Color.White.copy(alpha = 0.16f))
+                                        )
+
+                                        // Dynamic Island Collapse Button -> Shrinks Middle Bubble to Center Circle
+                                        Box(
+                                            modifier = Modifier
+                                                .size(28.dp)
+                                                .clip(CircleShape)
+                                                .background(Color.White.copy(alpha = 0.10f))
+                                                .clickable { isMiddleToolboxCollapsed = true },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.KeyboardArrowUp,
+                                                contentDescription = "Collapse Toolbar to Circle",
+                                                tint = Color.LightGray,
+                                                modifier = Modifier.size(18.dp)
+                                            )
                                         }
                                     }
-                                )
-                                FloatingToolButton(
-                                    icon = Icons.Default.TextFields,
-                                    isSelected = selectedStudioTool == StudioTool.TEXT,
-                                    onClick = {
-                                        selectedStudioTool = if (selectedStudioTool == StudioTool.TEXT) StudioTool.PEN else StudioTool.TEXT
-                                        if (selectedStudioTool == StudioTool.TEXT) {
-                                            Toast.makeText(context, "Text tool active: tap on page or type below", Toast.LENGTH_SHORT).show()
-                                        }
-                                    }
-                                )
-                                FloatingToolButton(
-                                    icon = Icons.Default.Spellcheck,
-                                    isSelected = false,
-                                    onClick = {
-                                        convertHandwritingToText(currentPageIndex)
-                                    }
-                                )
+                                }
                             }
                         }
 
-                        // === SECONDARY TEXT SUB-TOOLBAR (UNDER MIDDLE BAR - MATCHING REFERENCE IMAGE 2) ===
+                        // === SECONDARY TEXT SUB-TOOLBAR ===
                         AnimatedVisibility(
-                            visible = (selectedStudioTool == StudioTool.TEXT || selectedTextBoxId != null) && !isReadOnlyMode,
+                            visible = !isMiddleToolboxCollapsed && (selectedStudioTool == StudioTool.TEXT || selectedTextBoxId != null) && !isReadOnlyMode,
                             enter = fadeIn() + expandVertically(),
                             exit = fadeOut() + shrinkVertically()
                         ) {
@@ -2296,13 +2385,13 @@ fun CanvasEditorScreen(
                                 }
                             }
 
-                            Card(
-                                shape = RoundedCornerShape(14.dp),
-                                colors = CardDefaults.cardColors(containerColor = Color(0xFF1E1E1E).copy(alpha = 0.96f)),
-                                border = BorderStroke(1.dp, Color(0xFF2C2C2E)),
+                            Surface(
+                                shape = bubbleSquircle,
+                                color = bubbleTint,
+                                border = bubbleBorder,
                                 modifier = Modifier
                                     .padding(top = 6.dp)
-                                    .shadow(6.dp, RoundedCornerShape(14.dp))
+                                    .shadow(6.dp, bubbleSquircle)
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -2655,12 +2744,14 @@ fun CanvasEditorScreen(
                     }
                 }
 
-                // GROUP C: Top-Right Pill (+, ⊘, Hand Draw, ⋮)
-                Card(
-                    shape = RoundedCornerShape(12.dp),
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF1E1E1E).copy(alpha = 0.95f)),
-                    border = BorderStroke(1.dp, Color(0xFF2C2C2E)),
-                    modifier = Modifier.shadow(4.dp, RoundedCornerShape(12.dp))
+                // GROUP C: Top-Right Squircle Bubble (+, ⊘, Hand Draw, ⋮)
+                Surface(
+                    shape = bubbleSquircle,
+                    color = bubbleTint,
+                    border = bubbleBorder,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .shadow(6.dp, bubbleSquircle)
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
@@ -2806,19 +2897,20 @@ fun CanvasEditorScreen(
                 }
             }
         } else {
-            // MOBILE: Option A - Clean Spacious Top Header (Tools moved to thumb-friendly bottom dock)
+            // MOBILE: Clean Edge-to-Edge Translucent G2 Squircle Bubbles
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .statusBarsPadding()
                     .padding(horizontal = 10.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Card(
-                    shape = RoundedCornerShape(12.dp),
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF1E1E1E).copy(alpha = 0.95f)),
-                    border = BorderStroke(1.dp, Color(0xFF2C2C2E)),
-                    modifier = Modifier.shadow(4.dp, RoundedCornerShape(12.dp))
+                Surface(
+                    shape = bubbleSquircle,
+                    color = bubbleTint,
+                    border = bubbleBorder,
+                    modifier = Modifier.shadow(6.dp, bubbleSquircle)
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
@@ -2848,11 +2940,11 @@ fun CanvasEditorScreen(
                     }
                 }
 
-                Card(
-                    shape = RoundedCornerShape(12.dp),
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF1E1E1E).copy(alpha = 0.95f)),
-                    border = BorderStroke(1.dp, Color(0xFF2C2C2E)),
-                    modifier = Modifier.shadow(4.dp, RoundedCornerShape(12.dp))
+                Surface(
+                    shape = bubbleSquircle,
+                    color = bubbleTint,
+                    border = bubbleBorder,
+                    modifier = Modifier.shadow(6.dp, bubbleSquircle)
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
@@ -2897,111 +2989,181 @@ fun CanvasEditorScreen(
                 exit = fadeOut() + slideOutVertically(targetOffsetY = { it / 2 }),
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
                     .padding(bottom = 16.dp)
                     .imePadding()
             ) {
-                Card(
-                    shape = RoundedCornerShape(24.dp),
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF1E1E1E).copy(alpha = 0.96f)),
-                    border = BorderStroke(1.dp, Color(0xFF2C2C2E)),
-                    modifier = Modifier.shadow(10.dp, RoundedCornerShape(24.dp))
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                            .horizontalScroll(rememberScrollState()),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        FloatingToolButton(
-                            icon = Icons.Default.Create,
-                            isSelected = selectedStudioTool == StudioTool.PEN,
-                            hasSubOptions = true,
-                            onClick = {
-                                selectedStudioTool = StudioTool.PEN
-                                workspaceViewModel.selectTool(InkToolType.PEN)
-                            }
-                        )
-                        FloatingToolButton(
-                            icon = Icons.Default.Brush,
-                            isSelected = selectedStudioTool == StudioTool.HIGHLIGHTER,
-                            onClick = {
-                                selectedStudioTool = StudioTool.HIGHLIGHTER
-                                workspaceViewModel.selectTool(InkToolType.PEN)
-                            }
-                        )
-                        FloatingToolButton(
-                            icon = Icons.Default.AutoFixHigh,
-                            isSelected = selectedStudioTool == StudioTool.ERASER,
-                            onClick = {
-                                selectedStudioTool = StudioTool.ERASER
-                                workspaceViewModel.selectTool(InkToolType.ERASER)
-                            }
-                        )
-                        FloatingToolButton(
-                            icon = Icons.Default.HighlightAlt,
-                            isSelected = selectedStudioTool == StudioTool.LASSO,
-                            onClick = {
-                                selectedStudioTool = StudioTool.LASSO
-                                Toast.makeText(context, "Lasso active: draw a loop around strokes to select", Toast.LENGTH_SHORT).show()
-                            }
-                        )
-                        FloatingToolButton(
-                            icon = Icons.Default.TextFields,
-                            isSelected = selectedStudioTool == StudioTool.TEXT,
-                            onClick = {
-                                selectedStudioTool = if (selectedStudioTool == StudioTool.TEXT) StudioTool.PEN else StudioTool.TEXT
-                            }
-                        )
-                        FloatingToolButton(
-                            icon = Icons.Default.Category,
-                            isSelected = selectedStudioTool == StudioTool.SHAPE,
-                            onClick = {
-                                selectedStudioTool = if (selectedStudioTool == StudioTool.SHAPE) StudioTool.PEN else StudioTool.SHAPE
-                            }
-                        )
-                        FloatingToolButton(
-                            icon = Icons.Default.Adjust,
-                            isSelected = selectedStudioTool == StudioTool.PRESENT,
-                            onClick = {
-                                selectedStudioTool = if (selectedStudioTool == StudioTool.PRESENT) StudioTool.PEN else StudioTool.PRESENT
-                            }
-                        )
-                        FloatingToolButton(
-                            icon = Icons.Default.Spellcheck,
-                            isSelected = false,
-                            onClick = {
-                                convertHandwritingToText(currentPageIndex)
-                            }
-                        )
+                val mobileActiveIcon: ImageVector = when (selectedStudioTool) {
+                    StudioTool.PEN -> Icons.Default.Create
+                    StudioTool.HIGHLIGHTER -> Icons.Default.Brush
+                    StudioTool.ERASER -> Icons.Default.AutoFixHigh
+                    StudioTool.LASSO -> Icons.Default.HighlightAlt
+                    StudioTool.SHAPE -> Icons.Default.Category
+                    StudioTool.PRESENT -> Icons.Default.Adjust
+                    StudioTool.TEXT -> Icons.Default.TextFields
+                }
 
-                        // Voice Recording Mic Button (Always visible on mobile!)
-                        IconButton(onClick = { 
-                            voiceDialogAudioOnly = false
-                            showVoiceDialog = true 
-                        }, modifier = Modifier.size(34.dp)) {
-                            Icon(Icons.Default.Mic, contentDescription = "Voice Note & Transcription", tint = Color(0xFFFF7A30), modifier = Modifier.size(19.dp))
+                AnimatedContent(
+                    targetState = isMiddleToolboxCollapsed,
+                    transitionSpec = {
+                        (fadeIn(animationSpec = spring(stiffness = Spring.StiffnessMediumLow)) +
+                                scaleIn(initialScale = 0.7f, animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium)))
+                            .togetherWith(
+                                fadeOut(animationSpec = spring(stiffness = Spring.StiffnessMedium)) +
+                                        scaleOut(targetScale = 0.7f)
+                            )
+                            .using(
+                                SizeTransform(
+                                    clip = false,
+                                    sizeAnimationSpec = { _, _ ->
+                                        spring(dampingRatio = 0.76f, stiffness = Spring.StiffnessMediumLow)
+                                    }
+                                )
+                            )
+                    },
+                    label = "mobileDynamicIslandToolbox"
+                ) { collapsed ->
+                    if (collapsed) {
+                        Surface(
+                            onClick = { isMiddleToolboxCollapsed = false },
+                            shape = CircleShape,
+                            color = bubbleTint,
+                            border = BorderStroke(1.dp, Color(0xFF00BCD4).copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .size(44.dp)
+                                .shadow(10.dp, CircleShape)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = mobileActiveIcon,
+                                    contentDescription = "Expand Toolbar",
+                                    tint = Color(0xFF00BCD4),
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
+                    } else {
+                        Surface(
+                            shape = bubbleSquircle,
+                            color = bubbleTint,
+                            border = bubbleBorder,
+                            modifier = Modifier.shadow(10.dp, bubbleSquircle)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    .horizontalScroll(rememberScrollState()),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                FloatingToolButton(
+                                    icon = Icons.Default.Create,
+                                    isSelected = selectedStudioTool == StudioTool.PEN,
+                                    hasSubOptions = true,
+                                    onClick = {
+                                        selectedStudioTool = StudioTool.PEN
+                                        workspaceViewModel.selectTool(InkToolType.PEN)
+                                    }
+                                )
+                                FloatingToolButton(
+                                    icon = Icons.Default.Brush,
+                                    isSelected = selectedStudioTool == StudioTool.HIGHLIGHTER,
+                                    onClick = {
+                                        selectedStudioTool = StudioTool.HIGHLIGHTER
+                                        workspaceViewModel.selectTool(InkToolType.PEN)
+                                    }
+                                )
+                                FloatingToolButton(
+                                    icon = Icons.Default.AutoFixHigh,
+                                    isSelected = selectedStudioTool == StudioTool.ERASER,
+                                    onClick = {
+                                        selectedStudioTool = StudioTool.ERASER
+                                        workspaceViewModel.selectTool(InkToolType.ERASER)
+                                    }
+                                )
+                                FloatingToolButton(
+                                    icon = Icons.Default.HighlightAlt,
+                                    isSelected = selectedStudioTool == StudioTool.LASSO,
+                                    onClick = {
+                                        selectedStudioTool = StudioTool.LASSO
+                                        Toast.makeText(context, "Lasso active: draw a loop around strokes to select", Toast.LENGTH_SHORT).show()
+                                    }
+                                )
+                                FloatingToolButton(
+                                    icon = Icons.Default.TextFields,
+                                    isSelected = selectedStudioTool == StudioTool.TEXT,
+                                    onClick = {
+                                        selectedStudioTool = if (selectedStudioTool == StudioTool.TEXT) StudioTool.PEN else StudioTool.TEXT
+                                    }
+                                )
+                                FloatingToolButton(
+                                    icon = Icons.Default.Category,
+                                    isSelected = selectedStudioTool == StudioTool.SHAPE,
+                                    onClick = {
+                                        selectedStudioTool = if (selectedStudioTool == StudioTool.SHAPE) StudioTool.PEN else StudioTool.SHAPE
+                                    }
+                                )
+                                FloatingToolButton(
+                                    icon = Icons.Default.Adjust,
+                                    isSelected = selectedStudioTool == StudioTool.PRESENT,
+                                    onClick = {
+                                        selectedStudioTool = if (selectedStudioTool == StudioTool.PRESENT) StudioTool.PEN else StudioTool.PRESENT
+                                    }
+                                )
+                                FloatingToolButton(
+                                    icon = Icons.Default.Spellcheck,
+                                    isSelected = false,
+                                    onClick = {
+                                        convertHandwritingToText(currentPageIndex)
+                                    }
+                                )
 
-                        // Audio Recordings Manager with Badge (Always visible on mobile!)
-                        val allVoiceClips = notebook?.voiceNotes ?: emptyList()
-                        BadgedBox(
-                            badge = {
-                                if (allVoiceClips.isNotEmpty()) {
-                                    Badge(containerColor = Color(0xFF00BCD4), contentColor = Color.Black) {
-                                        Text("${allVoiceClips.size}", fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                                // Voice Recording Mic Button (Always visible on mobile!)
+                                IconButton(onClick = {
+                                    voiceDialogAudioOnly = false
+                                    showVoiceDialog = true
+                                }, modifier = Modifier.size(34.dp)) {
+                                    Icon(Icons.Default.Mic, contentDescription = "Voice Note & Transcription", tint = Color(0xFFFF7A30), modifier = Modifier.size(19.dp))
+                                }
+
+                                // Audio Recordings Manager with Badge (Always visible on mobile!)
+                                val allVoiceClips = notebook?.voiceNotes ?: emptyList()
+                                BadgedBox(
+                                    badge = {
+                                        if (allVoiceClips.isNotEmpty()) {
+                                            Badge(containerColor = Color(0xFF00BCD4), contentColor = Color.Black) {
+                                                Text("${allVoiceClips.size}", fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                                            }
+                                        }
+                                    }
+                                ) {
+                                    IconButton(onClick = { showAudioNotesDialog = true }, modifier = Modifier.size(34.dp)) {
+                                        Icon(Icons.Default.GraphicEq, contentDescription = "Audio Recordings Manager", tint = if (allVoiceClips.isNotEmpty()) Color(0xFF00BCD4) else Color.White, modifier = Modifier.size(19.dp))
                                     }
                                 }
-                            }
-                        ) {
-                            IconButton(onClick = { showAudioNotesDialog = true }, modifier = Modifier.size(34.dp)) {
-                                Icon(Icons.Default.GraphicEq, contentDescription = "Audio Recordings Manager", tint = if (allVoiceClips.isNotEmpty()) Color(0xFF00BCD4) else Color.White, modifier = Modifier.size(19.dp))
-                            }
-                        }
 
-                        // Color Palette Toggle for Mobile
-                        IconButton(onClick = { showMobilePalette = !showMobilePalette }, modifier = Modifier.size(34.dp)) {
-                            Icon(Icons.Default.Palette, contentDescription = "Palette", tint = if (showMobilePalette) Color(0xFF00BCD4) else Color.LightGray, modifier = Modifier.size(18.dp))
+                                // Color Palette Toggle for Mobile
+                                IconButton(onClick = { showMobilePalette = !showMobilePalette }, modifier = Modifier.size(34.dp)) {
+                                    Icon(Icons.Default.Palette, contentDescription = "Palette", tint = if (showMobilePalette) Color(0xFF00BCD4) else Color.LightGray, modifier = Modifier.size(18.dp))
+                                }
+
+                                // Collapse to Center Circle Button
+                                Box(
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.White.copy(alpha = 0.10f))
+                                        .clickable { isMiddleToolboxCollapsed = true },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.KeyboardArrowDown,
+                                        contentDescription = "Collapse Toolbar to Circle",
+                                        tint = Color.LightGray,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -3017,15 +3179,15 @@ fun CanvasEditorScreen(
             exit = fadeOut() + slideOutHorizontally { -it },
             modifier = Modifier
                 .align(Alignment.CenterStart)
-                .padding(start = 12.dp)
+                .padding(start = 10.dp)
         ) {
-            Card(
-                shape = RoundedCornerShape(26.dp),
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF1E1E1E).copy(alpha = 0.96f)),
-                border = BorderStroke(1.dp, Color(0xFF2C2C2E)),
+            Surface(
+                shape = capsuleSquircle,
+                color = bubbleTint,
+                border = bubbleBorder,
                 modifier = Modifier
-                    .shadow(8.dp, RoundedCornerShape(26.dp))
-                    .width(46.dp)
+                    .shadow(8.dp, capsuleSquircle)
+                    .width(42.dp)
             ) {
                 Column(
                     modifier = Modifier.padding(vertical = 10.dp, horizontal = 4.dp),
@@ -3175,15 +3337,15 @@ fun CanvasEditorScreen(
             exit = fadeOut() + slideOutHorizontally { -it },
             modifier = Modifier
                 .align(Alignment.CenterStart)
-                .padding(start = 12.dp)
+                .padding(start = 10.dp)
         ) {
-            Card(
-                shape = RoundedCornerShape(26.dp),
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF1E1E1E).copy(alpha = 0.96f)),
-                border = BorderStroke(1.dp, Color(0xFF2C2C2E)),
+            Surface(
+                shape = capsuleSquircle,
+                color = bubbleTint,
+                border = bubbleBorder,
                 modifier = Modifier
-                    .shadow(8.dp, RoundedCornerShape(26.dp))
-                    .width(46.dp)
+                    .shadow(8.dp, capsuleSquircle)
+                    .width(42.dp)
             ) {
                 Column(
                     modifier = Modifier.padding(vertical = 10.dp, horizontal = 4.dp),
@@ -3274,7 +3436,7 @@ fun CanvasEditorScreen(
         }
 
         // ==========================================
-        // 3C. LEFT FLOATING COLOR & STROKE PALETTE
+        // 3C. LEFT FLOATING COLOR & STROKE PALETTE (SLIMMER TRANSLUCENT G2 CAPSULE)
         // ==========================================
         AnimatedVisibility(
             visible = !isReadOnlyMode && (isTablet || showMobilePalette) && selectedStudioTool != StudioTool.SHAPE && selectedStudioTool != StudioTool.PRESENT,
@@ -3282,22 +3444,22 @@ fun CanvasEditorScreen(
             exit = fadeOut(),
             modifier = Modifier
                 .align(Alignment.CenterStart)
-                .padding(start = 12.dp)
+                .padding(start = 10.dp)
         ) {
             val isTransparentSplitPalette = isInSplitScreen && !isSplitPaletteExpanded
             val splitPaletteAlpha by animateFloatAsState(
-                targetValue = if (isTransparentSplitPalette) 0.20f else 0.95f,
+                targetValue = if (isTransparentSplitPalette) 0.20f else 0.68f,
                 label = "splitPaletteAlpha"
             )
 
-            Card(
-                shape = RoundedCornerShape(22.dp),
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF1E1E1E).copy(alpha = splitPaletteAlpha)),
-                border = BorderStroke(1.dp, Color(0xFF2C2C2E).copy(alpha = if (isTransparentSplitPalette) 0.35f else 1.0f)),
+            Surface(
+                shape = capsuleSquircle,
+                color = Color(0xFF0A0A0D).copy(alpha = splitPaletteAlpha),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = if (isTransparentSplitPalette) 0.08f else 0.14f)),
                 modifier = Modifier
-                    .shadow(if (isTransparentSplitPalette) 0.dp else 6.dp, RoundedCornerShape(22.dp))
-                    .width(44.dp)
-                    .graphicsLayer { alpha = if (isTransparentSplitPalette) 0.22f else 1.0f }
+                    .shadow(if (isTransparentSplitPalette) 0.dp else 6.dp, capsuleSquircle)
+                    .width(32.dp)
+                    .graphicsLayer { alpha = if (isTransparentSplitPalette) 0.28f else 1.0f }
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null
@@ -3308,9 +3470,9 @@ fun CanvasEditorScreen(
                     }
             ) {
                 Column(
-                    modifier = Modifier.padding(vertical = 12.dp, horizontal = 6.dp),
+                    modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     // Red Swatch (Default)
                     PaletteColorDot(
@@ -3344,7 +3506,7 @@ fun CanvasEditorScreen(
                         modifier = Modifier
                             .size(22.dp)
                             .clip(CircleShape)
-                            .background(Color(0xFF2A2A2E))
+                            .background(Color.White.copy(alpha = 0.12f))
                             .clickable {
                                 if (isInSplitScreen && !isSplitPaletteExpanded) {
                                     isSplitPaletteExpanded = true
@@ -3357,14 +3519,14 @@ fun CanvasEditorScreen(
                         Icon(Icons.Default.Add, contentDescription = "Choose Custom Color", tint = Color.LightGray, modifier = Modifier.size(13.dp))
                     }
 
-                    HorizontalDivider(color = Color(0xFF333333), modifier = Modifier.padding(horizontal = 2.dp))
+                    HorizontalDivider(color = Color.White.copy(alpha = 0.14f), modifier = Modifier.padding(horizontal = 2.dp))
 
                     // Stroke Thickness Slider Trigger
                     Box(
                         modifier = Modifier
                             .size(24.dp)
                             .clip(CircleShape)
-                            .background(Color(0xFF2A2A2E))
+                            .background(Color.White.copy(alpha = 0.12f))
                             .clickable {
                                 if (isInSplitScreen && !isSplitPaletteExpanded) {
                                     isSplitPaletteExpanded = true
@@ -4996,8 +5158,8 @@ private fun FloatingToolButton(
     Box(
         modifier = Modifier
             .size(34.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (isSelected) Color(0xFF2E2E34) else Color.Transparent)
+            .clip(G2SquircleCornerShape(10.dp))
+            .background(if (isSelected) Color.White.copy(alpha = 0.16f) else Color.Transparent)
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center
     ) {

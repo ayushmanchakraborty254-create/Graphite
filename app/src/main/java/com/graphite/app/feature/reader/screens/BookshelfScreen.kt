@@ -1063,7 +1063,7 @@ fun BookshelfScreen(
                         modifier = Modifier.fillMaxSize(),
                         horizontalArrangement = Arrangement.spacedBy(16.dp),
                         verticalArrangement = Arrangement.spacedBy(18.dp),
-                        contentPadding = PaddingValues(bottom = 88.dp)
+                        contentPadding = PaddingValues(bottom = 136.dp)
                     ) {
                         items(visibleSubfolders, key = { "sub_${it.id}" }) { subfolder ->
                             val subCount = books.count { it.driveFolderId == subfolder.id }
@@ -1121,7 +1121,7 @@ fun BookshelfScreen(
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
                         verticalArrangement = Arrangement.spacedBy(16.dp),
-                        contentPadding = PaddingValues(bottom = 88.dp)
+                        contentPadding = PaddingValues(bottom = 136.dp)
                     ) {
                         items(visibleSubfolders, key = { "sub_${it.id}" }) { subfolder ->
                             val subCount = books.count { it.driveFolderId == subfolder.id }
@@ -1179,7 +1179,7 @@ fun BookshelfScreen(
             }
         }
 
-        // Floating Action Button (FAB) matching Page 2
+        // Floating Action Button (FAB) stacked cleanly above collapsed Navigation button
         FloatingActionButton(
             onClick = {
                 if (!hasActiveSession) {
@@ -1194,7 +1194,8 @@ fun BookshelfScreen(
             shape = CircleShape,
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .padding(end = 24.dp, bottom = 24.dp)
+                .navigationBarsPadding()
+                .padding(end = 22.dp, bottom = 72.dp)
                 .size(56.dp)
         ) {
             Icon(
