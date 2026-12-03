@@ -1,8 +1,8 @@
 {
-  "versionCode": 113,
+  "versionCode": 115,
   "versionName": "1.0.0",
-  "commitSha": "7873957",
-  "commitMessage": "feat: compact library header, collapsed bottom nav dropdown, G2 squircle translucent editor bubbles, and Dynamic Island toolbar",
-  "buildDate": "2026-12-03 06:58 UTC",
+  "commitSha": "e9b22ef",
+  "commitMessage": "fix: eliminate updater HTTP 404 race condition and upload release APK before version.json",
+  "buildDate": "2026-12-03 07:09 UTC",
   "downloadUrl": "https://github.com/ayushmanchakraborty254-create/Graphite/releases/download/latest/Graphite-v1.0.0.apk"
 }
