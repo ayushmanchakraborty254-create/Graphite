@@ -67,7 +67,7 @@ jobs:
           }
           EOF
 
-      - name: Update Latest Release
+      - name: Update Latest Release APK First
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
@@ -84,9 +84,15 @@ jobs:
           make_latest: true
           files: |
             Graphite-v1.0.0.apk
-            version.json
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish Release version.json After APK Is Live
+        run: |
+          gh release upload latest version.json --clobber
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Sync version.json on repository
         run: |

@@ -357,46 +357,27 @@ class AppUpdateManager(
                 var updateInfo: UpdateInfo? = null
                 val timestamp = System.currentTimeMillis()
 
-                // Strategy 1: Fetch raw version.json from main (instant, real-time, no API rate limits)
-                try {
-                    val rawUrlWithParam = "$rawVersionUrl?_nocache=$timestamp"
-                    val req = Request.Builder()
-                        .url(rawUrlWithParam)
-                        .addHeader("User-Agent", "Graphite-Android-App/1.0.0")
-                        .addHeader("Cache-Control", "no-cache, no-store, must-revalidate")
-                        .addHeader("Pragma", "no-cache")
-                        .build()
-                    checkHttpClient.newCall(req).execute().use { resp ->
-                        if (resp.isSuccessful) {
-                            val body = resp.body?.string() ?: ""
-                            updateInfo = parseVersionJson(body)
-                        }
-                    }
-                } catch (_: Exception) {}
-
-                // Strategy 2: Fetch version.json from GitHub Releases latest download
-                if (updateInfo == null) {
-                    for (targetUrl in listOf(releaseVersionUrl, releaseVersionAltUrl)) {
-                        try {
-                            val releaseUrlWithParam = "$targetUrl?_nocache=$timestamp"
-                            val req = Request.Builder()
-                                .url(releaseUrlWithParam)
-                                .addHeader("User-Agent", "Graphite-Android-App/1.0.0")
-                                .addHeader("Cache-Control", "no-cache, no-store, must-revalidate")
-                                .addHeader("Pragma", "no-cache")
-                                .build()
-                            checkHttpClient.newCall(req).execute().use { resp ->
-                                if (resp.isSuccessful) {
-                                    val body = resp.body?.string() ?: ""
-                                    updateInfo = parseVersionJson(body)
-                                }
+                // Strategy 1: Fetch version.json directly from GitHub Releases (only exists after APK is published)
+                for (targetUrl in listOf(releaseVersionUrl, releaseVersionAltUrl)) {
+                    try {
+                        val releaseUrlWithParam = "$targetUrl?_nocache=$timestamp"
+                        val req = Request.Builder()
+                            .url(releaseUrlWithParam)
+                            .addHeader("User-Agent", "Graphite-Android-App/1.0.0")
+                            .addHeader("Cache-Control", "no-cache, no-store, must-revalidate")
+                            .addHeader("Pragma", "no-cache")
+                            .build()
+                        checkHttpClient.newCall(req).execute().use { resp ->
+                            if (resp.isSuccessful) {
+                                val body = resp.body?.string() ?: ""
+                                updateInfo = parseVersionJson(body)
                             }
-                            if (updateInfo != null) break
-                        } catch (_: Exception) {}
-                    }
+                        }
+                        if (updateInfo != null) break
+                    } catch (_: Exception) {}
                 }
 
-                // Strategy 3: Query GitHub Releases API for latest release
+                // Strategy 2: Query GitHub Releases API for latest release (live browser_download_url & exact size)
                 if (updateInfo == null) {
                     try {
                         val apiReq = Request.Builder()
@@ -452,7 +433,7 @@ class AppUpdateManager(
                     } catch (_: Exception) {}
                 }
 
-                // Strategy 4: Fall back to all releases API
+                // Strategy 3: Fall back to all releases API
                 if (updateInfo == null) {
                     try {
                         val apiReq = Request.Builder()
@@ -504,6 +485,25 @@ class AppUpdateManager(
                                         apkSize = apkSize
                                     )
                                 }
+                            }
+                        }
+                    } catch (_: Exception) {}
+                }
+
+                // Strategy 4: Fallback to raw version.json from main
+                if (updateInfo == null) {
+                    try {
+                        val rawUrlWithParam = "$rawVersionUrl?_nocache=$timestamp"
+                        val req = Request.Builder()
+                            .url(rawUrlWithParam)
+                            .addHeader("User-Agent", "Graphite-Android-App/1.0.0")
+                            .addHeader("Cache-Control", "no-cache, no-store, must-revalidate")
+                            .addHeader("Pragma", "no-cache")
+                            .build()
+                        checkHttpClient.newCall(req).execute().use { resp ->
+                            if (resp.isSuccessful) {
+                                val body = resp.body?.string() ?: ""
+                                updateInfo = parseVersionJson(body)
                             }
                         }
                     } catch (_: Exception) {}
@@ -576,7 +576,15 @@ class AppUpdateManager(
                 }
 
                 if (isNewer) {
-                    val finalInfo = resolvedInfo.copy(isNewer = true)
+                    // Verify that the APK download asset is actually live (not 404 mid-CI upload)
+                    val verifiedUrl = resolveReachableApkUrl(resolvedInfo.downloadUrl)
+                    if (verifiedUrl == null) {
+                        _updateState.value = UpdateState.Idle
+                        withContext(Dispatchers.Main) { onComplete(false) }
+                        return@launch
+                    }
+
+                    val finalInfo = resolvedInfo.copy(isNewer = true, downloadUrl = verifiedUrl)
                     _latestAvailableUpdate.value = finalInfo
 
                     if (context != null) {
@@ -595,6 +603,30 @@ class AppUpdateManager(
                 withContext(Dispatchers.Main) { onComplete(false) }
             }
         }
+    }
+
+    private fun resolveReachableApkUrl(candidateUrl: String): String? {
+        val urlsToTry = linkedSetOf(
+            candidateUrl,
+            "https://github.com/$githubRepo/releases/latest/download/Graphite-v1.0.0.apk",
+            "https://github.com/$githubRepo/releases/download/latest/Graphite-v1.0.0.apk"
+        )
+        for (url in urlsToTry) {
+            try {
+                val probeReq = Request.Builder()
+                    .url(url)
+                    .get()
+                    .addHeader("Range", "bytes=0-0")
+                    .addHeader("User-Agent", "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36")
+                    .build()
+                checkHttpClient.newCall(probeReq).execute().use { resp ->
+                    if (resp.isSuccessful || resp.code == 206) {
+                        return url
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+        return null
     }
 
     /**
@@ -649,13 +681,14 @@ class AppUpdateManager(
                 var lastException: Exception? = null
                 var totalBytesRead = 0L
                 var totalExpectedBytes = knownTotalBytes
+                var activeDownloadUrl = downloadUrl
 
-                while (attempts < 3 && !success && isActive) {
+                while (attempts < 4 && !success && isActive) {
                     attempts++
                     try {
                         val existingLength = if (stagingFile.exists()) stagingFile.length() else 0L
                         val requestBuilder = Request.Builder()
-                            .url(downloadUrl)
+                            .url(activeDownloadUrl)
                             .addHeader("User-Agent", "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36")
                             .addHeader("Accept", "*/*")
 
@@ -666,72 +699,81 @@ class AppUpdateManager(
                             stagingFile.delete()
                         }
 
-                        val response = httpClient.newCall(requestBuilder.build()).execute()
-                        val isPartial = response.code == 206
-                        val isOk = response.code == 200
+                        httpClient.newCall(requestBuilder.build()).execute().use { response ->
+                            val isPartial = response.code == 206
+                            val isOk = response.code == 200
 
-                        if (!isPartial && !isOk) {
-                            if (response.code == 416) {
-                                stagingFile.delete()
-                                continue
-                            }
-                            throw IOException("HTTP ${response.code} ${response.message}")
-                        }
-
-                        val body = response.body ?: throw IOException("Empty response body")
-                        val append = isPartial && existingLength > 0L
-                        if (!append && stagingFile.exists()) {
-                            stagingFile.delete()
-                        }
-
-                        val startBytes = if (append) existingLength else 0L
-                        totalBytesRead = startBytes
-
-                        val bodyLen = body.contentLength()
-                        totalExpectedBytes = if (isPartial) {
-                            val contentRange = response.header("Content-Range")
-                            val totalFromRange = contentRange?.substringAfterLast('/')?.toLongOrNull()
-                            totalFromRange ?: if (bodyLen > 0L) startBytes + bodyLen else knownTotalBytes
-                        } else {
-                            if (bodyLen > 0L) bodyLen else knownTotalBytes
-                        }
-
-                        body.byteStream().use { inputStream ->
-                            FileOutputStream(stagingFile, append).use { outputStream ->
-                                val buffer = ByteArray(65536)
-                                var bytesRead: Int
-                                var lastUpdateTime = System.currentTimeMillis()
-                                var bytesSinceLastUpdate = 0L
-                                var smoothedSpeedKbps = 0L
-
-                                while (inputStream.read(buffer).also { bytesRead = it } != -1) {
-                                    if (!isActive) break
-                                    outputStream.write(buffer, 0, bytesRead)
-                                    totalBytesRead += bytesRead
-                                    bytesSinceLastUpdate += bytesRead
-
-                                    val now = System.currentTimeMillis()
-                                    val elapsed = now - lastUpdateTime
-                                    if (elapsed >= 250L || (totalExpectedBytes > 0L && totalBytesRead >= totalExpectedBytes)) {
-                                        val instantSpeed = if (elapsed > 0L) (bytesSinceLastUpdate * 1000L) / (elapsed * 1024L) else 0L
-                                        smoothedSpeedKbps = if (smoothedSpeedKbps == 0L) instantSpeed else ((smoothedSpeedKbps * 3 + instantSpeed) / 4)
-                                        lastUpdateTime = now
-                                        bytesSinceLastUpdate = 0L
-
-                                        val progress = if (totalExpectedBytes > 0L) {
-                                            ((totalBytesRead * 100L) / totalExpectedBytes).toInt().coerceIn(0, 100)
-                                        } else 0
-
-                                        _updateState.value = UpdateState.Downloading(
-                                            progressPercent = progress,
-                                            bytesDownloaded = totalBytesRead,
-                                            totalBytes = totalExpectedBytes,
-                                            speedKbps = smoothedSpeedKbps
-                                        )
-                                        showDownloadProgressNotification(context, progress, smoothedSpeedKbps)
-                                    }
+                            if (!isPartial && !isOk) {
+                                if (response.code == 416) {
+                                    stagingFile.delete()
+                                    throw IOException("Range mismatch, restarting clean download")
                                 }
-                                outputStream.flush()
+                                if (response.code == 404) {
+                                    // Asset might be transiently replacing during CI release upload; refresh URL via API and retry
+                                    val resolvedFallback = resolveReachableApkUrl(activeDownloadUrl)
+                                    if (resolvedFallback != null) {
+                                        activeDownloadUrl = resolvedFallback
+                                    }
+                                    throw IOException("HTTP 404 - Update package is publishing, retrying...")
+                                }
+                                throw IOException("HTTP ${response.code} ${response.message}")
+                            }
+
+                            val body = response.body ?: throw IOException("Empty response body")
+                            val append = isPartial && existingLength > 0L
+                            if (!append && stagingFile.exists()) {
+                                stagingFile.delete()
+                            }
+
+                            val startBytes = if (append) existingLength else 0L
+                            totalBytesRead = startBytes
+
+                            val bodyLen = body.contentLength()
+                            totalExpectedBytes = if (isPartial) {
+                                val contentRange = response.header("Content-Range")
+                                val totalFromRange = contentRange?.substringAfterLast('/')?.toLongOrNull()
+                                totalFromRange ?: if (bodyLen > 0L) startBytes + bodyLen else knownTotalBytes
+                            } else {
+                                if (bodyLen > 0L) bodyLen else knownTotalBytes
+                            }
+
+                            body.byteStream().use { inputStream ->
+                                FileOutputStream(stagingFile, append).use { outputStream ->
+                                    val buffer = ByteArray(65536)
+                                    var bytesRead: Int
+                                    var lastUpdateTime = System.currentTimeMillis()
+                                    var bytesSinceLastUpdate = 0L
+                                    var smoothedSpeedKbps = 0L
+
+                                    while (inputStream.read(buffer).also { bytesRead = it } != -1) {
+                                        if (!isActive) break
+                                        outputStream.write(buffer, 0, bytesRead)
+                                        totalBytesRead += bytesRead
+                                        bytesSinceLastUpdate += bytesRead
+
+                                        val now = System.currentTimeMillis()
+                                        val elapsed = now - lastUpdateTime
+                                        if (elapsed >= 250L || (totalExpectedBytes > 0L && totalBytesRead >= totalExpectedBytes)) {
+                                            val instantSpeed = if (elapsed > 0L) (bytesSinceLastUpdate * 1000L) / (elapsed * 1024L) else 0L
+                                            smoothedSpeedKbps = if (smoothedSpeedKbps == 0L) instantSpeed else ((smoothedSpeedKbps * 3 + instantSpeed) / 4)
+                                            lastUpdateTime = now
+                                            bytesSinceLastUpdate = 0L
+
+                                            val progress = if (totalExpectedBytes > 0L) {
+                                                ((totalBytesRead * 100L) / totalExpectedBytes).toInt().coerceIn(0, 100)
+                                            } else 0
+
+                                            _updateState.value = UpdateState.Downloading(
+                                                progressPercent = progress,
+                                                bytesDownloaded = totalBytesRead,
+                                                totalBytes = totalExpectedBytes,
+                                                speedKbps = smoothedSpeedKbps
+                                            )
+                                            showDownloadProgressNotification(context, progress, smoothedSpeedKbps)
+                                        }
+                                    }
+                                    outputStream.flush()
+                                }
                             }
                         }
 
@@ -753,16 +795,16 @@ class AppUpdateManager(
                                 stagingFile.delete()
                                 throw IOException("Package verification failed on downloaded archive")
                             }
-                        } else if (attempts < 3 && isActive) {
+                        } else if (attempts < 4 && isActive) {
                             stagingFile.delete()
-                            delay(1000L * attempts)
+                            delay(2500L * attempts)
                         }
                     } catch (e: Exception) {
                         lastException = e
                         if (!isActive) return@launch
                         stagingFile.delete()
-                        if (attempts < 3) {
-                            delay(1000L * attempts)
+                        if (attempts < 4) {
+                            delay(2500L * attempts)
                         }
                     }
                 }
