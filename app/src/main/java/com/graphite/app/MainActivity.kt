@@ -88,6 +88,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        GraphiteApplication.instance.recordBreadcrumb("activity_onCreate")
         try {
             enableEdgeToEdge()
         } catch (_: Throwable) {}
@@ -108,26 +109,46 @@ class MainActivity : ComponentActivity() {
         } catch (e: Throwable) {
             android.util.Log.e("MainActivity", "Failed to handle share intent on create: ${e.message}", e)
         }
+        GraphiteApplication.instance.recordBreadcrumb("activity_setContent")
         setContent {
 
             GraphiteTheme {
                 var isSafeModeActive by remember {
-                    mutableStateOf(GraphiteApplication.instance.consecutiveCrashCount >= 2)
+                    mutableStateOf(
+                        GraphiteApplication.instance.shouldStartInSafeMode ||
+                            GraphiteApplication.instance.consecutiveCrashCount >= 1
+                    )
                 }
                 var pendingCrashReport by remember {
                     mutableStateOf(GraphiteApplication.instance.lastCrashReport)
+                }
+                var initialSafeTab by remember {
+                    mutableStateOf(NavigationTab.RECENT)
+                }
+                var isSafeWorkspaceSession by remember {
+                    mutableStateOf(GraphiteApplication.instance.safeWorkspaceMode)
                 }
 
                 if (isSafeModeActive) {
                     SafeModeRecoveryScreen(
                         crashReport = pendingCrashReport ?: "No stack trace captured.",
+                        onOpenSafeNotes = {
+                            GraphiteApplication.instance.safeWorkspaceMode = true
+                            isSafeWorkspaceSession = true
+                            initialSafeTab = NavigationTab.NOTESHELF
+                            pendingCrashReport = null
+                            isSafeModeActive = false
+                        },
                         onContinueNormally = {
-                            GraphiteApplication.instance.markLaunchHealthy()
+                            GraphiteApplication.instance.safeWorkspaceMode = false
+                            isSafeWorkspaceSession = false
+                            pendingCrashReport = null
                             isSafeModeActive = false
                         },
                         onClearCacheAndContinue = {
+                            GraphiteApplication.instance.safeWorkspaceMode = false
+                            isSafeWorkspaceSession = false
                             GraphiteApplication.instance.clearTemporaryCachesSafely()
-                            GraphiteApplication.instance.markLaunchHealthy()
                             GraphiteApplication.instance.clearLastCrashReport()
                             pendingCrashReport = null
                             isSafeModeActive = false
@@ -137,7 +158,7 @@ class MainActivity : ComponentActivity() {
                 }
 
                 LaunchedEffect(Unit) {
-                    kotlinx.coroutines.delay(5_000L)
+                    kotlinx.coroutines.delay(12_000L)
                     GraphiteApplication.instance.markLaunchHealthy()
                 }
 
@@ -194,9 +215,20 @@ class MainActivity : ComponentActivity() {
                 }
 
                 var currentDestination by remember {
-                    mutableStateOf<ActiveDestination>(ActiveDestination.MainTab(NavigationTab.RECENT))
+                    mutableStateOf<ActiveDestination>(ActiveDestination.MainTab(initialSafeTab))
                 }
-                var selectedTab by rememberSaveable { mutableStateOf(NavigationTab.RECENT) }
+                var selectedTab by rememberSaveable { mutableStateOf(initialSafeTab) }
+
+                LaunchedEffect(currentDestination) {
+                    val step = when (val d = currentDestination) {
+                        is ActiveDestination.MainTab -> "ui_tab_${d.tab.name.lowercase()}"
+                        is ActiveDestination.ReaderView -> "ui_reader_${d.bookId}"
+                        is ActiveDestination.CanvasEditor -> "ui_canvas_${d.notebookId}"
+                        is ActiveDestination.SplitScreen -> "ui_split_${d.docAId}"
+                        is ActiveDestination.Diagnostics -> "ui_diagnostics"
+                    }
+                    GraphiteApplication.instance.recordBreadcrumb(step)
+                }
 
                 val isRootTab = currentDestination is ActiveDestination.MainTab
                 val context = androidx.compose.ui.platform.LocalContext.current
@@ -267,34 +299,42 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                DisposableEffect(Unit) {
-                    if (intent?.action == com.graphite.app.core.updater.AppUpdateManager.ACTION_SHOW_UPDATE) {
-                        appUpdateManager.checkForUpdates(context, isManualCheck = true)
+                if (!isSafeWorkspaceSession) {
+                    DisposableEffect(Unit) {
+                        if (intent?.action == com.graphite.app.core.updater.AppUpdateManager.ACTION_SHOW_UPDATE) {
+                            try {
+                                appUpdateManager.checkForUpdates(context, isManualCheck = true)
+                            } catch (_: Throwable) {}
+                        }
+                        onDispose {}
                     }
-                    onDispose {}
-                }
 
-                val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
-                DisposableEffect(lifecycleOwner) {
-                    val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
-                        if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
-                            appUpdateManager.checkForUpdates(context)
+                    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+                    DisposableEffect(lifecycleOwner) {
+                        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+                            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                                try {
+                                    appUpdateManager.checkForUpdates(context)
+                                } catch (_: Throwable) {}
+                            }
+                        }
+                        lifecycleOwner.lifecycle.addObserver(observer)
+                        onDispose {
+                            lifecycleOwner.lifecycle.removeObserver(observer)
                         }
                     }
-                    lifecycleOwner.lifecycle.addObserver(observer)
-                    onDispose {
-                        lifecycleOwner.lifecycle.removeObserver(observer)
+                    LaunchedEffect(Unit) {
+                        while (true) {
+                            try {
+                                appUpdateManager.checkForUpdates(context)
+                            } catch (_: Throwable) {}
+                            kotlinx.coroutines.delay(180_000L) // Auto re-check every 3 minutes while active
+                        }
                     }
-                }
-                LaunchedEffect(Unit) {
-                    while (true) {
-                        appUpdateManager.checkForUpdates(context)
-                        kotlinx.coroutines.delay(180_000L) // Auto re-check every 3 minutes while active
-                    }
-                }
-                com.graphite.app.core.updater.AppUpdateModalDialog(updateManager = appUpdateManager, context = context)
+                    com.graphite.app.core.updater.AppUpdateModalDialog(updateManager = appUpdateManager, context = context)
 
-                GoogleDriveUploadWorkflow(GraphiteApplication.instance.googleDriveManager)
+                    GoogleDriveUploadWorkflow(GraphiteApplication.instance.googleDriveManager)
+                }
 
                 Scaffold(
                     modifier = Modifier.fillMaxSize(),
@@ -680,23 +720,37 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        GraphiteApplication.instance.appUpdateManager.checkPendingInstall(this)
+        if (!GraphiteApplication.instance.safeWorkspaceMode) {
+            try {
+                GraphiteApplication.instance.appUpdateManager.checkPendingInstall(this)
+            } catch (_: Throwable) {}
+        }
     }
 
     override fun onStop() {
         super.onStop()
-        try {
-            GraphiteApplication.instance.supabaseSyncManager.triggerAutoSync(debounceMs = 0L)
-        } catch (_: Exception) {}
+        if (!GraphiteApplication.instance.safeWorkspaceMode) {
+            try {
+                GraphiteApplication.instance.supabaseSyncManager.triggerAutoSync(debounceMs = 0L)
+            } catch (_: Throwable) {}
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleDeepLinkIntent(intent)
-        handleShareIntent(intent)
-        if (intent.action == com.graphite.app.core.updater.AppUpdateManager.ACTION_SHOW_UPDATE) {
-            GraphiteApplication.instance.appUpdateManager.checkForUpdates(this, isManualCheck = true)
+        try {
+            handleDeepLinkIntent(intent)
+        } catch (_: Throwable) {}
+        try {
+            handleShareIntent(intent)
+        } catch (_: Throwable) {}
+        if (!GraphiteApplication.instance.safeWorkspaceMode &&
+            intent.action == com.graphite.app.core.updater.AppUpdateManager.ACTION_SHOW_UPDATE
+        ) {
+            try {
+                GraphiteApplication.instance.appUpdateManager.checkForUpdates(this, isManualCheck = true)
+            } catch (_: Throwable) {}
         }
     }
 
@@ -767,6 +821,7 @@ private fun SplitPaneDocScreen(
 @Composable
 private fun SafeModeRecoveryScreen(
     crashReport: String,
+    onOpenSafeNotes: () -> Unit,
     onContinueNormally: () -> Unit,
     onClearCacheAndContinue: () -> Unit
 ) {
@@ -779,7 +834,7 @@ private fun SafeModeRecoveryScreen(
             .background(GraphiteBlack)
             .systemBarsPadding()
             .padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         androidx.compose.material3.Text(
             text = "Graphite Safe Mode",
@@ -787,7 +842,7 @@ private fun SafeModeRecoveryScreen(
             fontSize = 22.sp
         )
         androidx.compose.material3.Text(
-            text = "Graphite detected repeated crashes. Your notes and folders are safe on disk. Copy the diagnostic log below or clear temporary caches to continue studying.",
+            text = "Graphite detected an unexpected stop on the last launch. Your notes and folders are safe on disk. Open Notes Safely to skip background sync/updates, or copy the diagnostic log below.",
             color = Color(0xFFCCCCCC),
             fontSize = 13.sp
         )
@@ -807,6 +862,13 @@ private fun SafeModeRecoveryScreen(
                 fontSize = 11.sp
             )
         }
+        androidx.compose.material3.Button(
+            onClick = onOpenSafeNotes,
+            colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = Color(0xFFFF7A30)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            androidx.compose.material3.Text("Open Notes Safely (Skip Sync & Recents)", color = Color.White)
+        }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -820,9 +882,8 @@ private fun SafeModeRecoveryScreen(
             ) {
                 androidx.compose.material3.Text("Copy Crash Log", color = Color.White)
             }
-            androidx.compose.material3.Button(
+            androidx.compose.material3.OutlinedButton(
                 onClick = onClearCacheAndContinue,
-                colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = Color(0xFFFF7A30)),
                 modifier = Modifier.weight(1f)
             ) {
                 androidx.compose.material3.Text("Clear Cache & Open", color = Color.White)
@@ -832,7 +893,7 @@ private fun SafeModeRecoveryScreen(
             onClick = onContinueNormally,
             modifier = Modifier.align(Alignment.CenterHorizontally)
         ) {
-            androidx.compose.material3.Text("Continue Without Clearing Cache", color = Color(0xFFAAAAAA))
+            androidx.compose.material3.Text("Open Normally", color = Color(0xFFAAAAAA))
         }
     }
 }

@@ -702,8 +702,12 @@ class GoogleDriveManager(
     val linkedCloudFolders: StateFlow<List<DriveFolder>> = _linkedCloudFolders.asStateFlow()
 
     init {
-        restoreAuthState()
-        refreshBookshelfFolders()
+        try {
+            restoreAuthState()
+            refreshBookshelfFolders()
+        } catch (e: Throwable) {
+            SafeLogger.e("GoogleDriveManager", "Init restore failed safely: ${e.message}", e)
+        }
     }
 
     private fun restoreAuthState() {
@@ -1640,7 +1644,7 @@ class GoogleDriveManager(
         val list = if (!jsonStr.isNullOrBlank()) {
             try {
                 Json.decodeFromString<List<DriveFolder>>(jsonStr)
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 emptyList()
             }
         } else {
@@ -1804,7 +1808,7 @@ class GoogleDriveManager(
         val list = if (!jsonStr.isNullOrBlank()) {
             try {
                 Json.decodeFromString<List<DriveFolder>>(jsonStr)
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 emptyList()
             }
         } else {

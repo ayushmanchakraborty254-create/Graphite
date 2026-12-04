@@ -23,7 +23,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.graphite.app.core.theme.G2SquircleCornerShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import com.graphite.app.core.theme.GraphiteBlack
 import com.graphite.app.core.theme.GraphiteOrange
 
@@ -53,8 +53,8 @@ fun GraphiteFloatingNavDropdown(
         NavigationTab.ME -> Icons.Filled.Person
     }
 
-    val bubbleShape = remember { G2SquircleCornerShape(16.dp) }
-    val menuShape = remember { G2SquircleCornerShape(18.dp) }
+    val bubbleShape = remember { RoundedCornerShape(16.dp) }
+    val menuShape = remember { RoundedCornerShape(18.dp) }
 
     Box(modifier = modifier) {
         Surface(
@@ -113,7 +113,7 @@ fun GraphiteFloatingNavDropdown(
                             Box(
                                 modifier = Modifier
                                     .size(30.dp)
-                                    .clip(G2SquircleCornerShape(10.dp))
+                                    .clip(RoundedCornerShape(10.dp))
                                     .background(if (isSelected) GraphiteOrange.copy(alpha = 0.2f) else Color.Transparent),
                                 contentAlignment = Alignment.Center
                             ) {
