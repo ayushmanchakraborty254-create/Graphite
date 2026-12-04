@@ -1,8 +1,8 @@
 {
-  "versionCode": 120,
+  "versionCode": 122,
   "versionName": "1.0.0",
-  "commitSha": "3e0f40d",
-  "commitMessage": "fix: prevent mid-session OOM/concurrency crashes, add atomic storage, and Safe Mode crash guard",
-  "buildDate": "2026-12-04 05:50 UTC",
+  "commitSha": "da2d564",
+  "commitMessage": "fix: harden PDF renderer cleanup, remove unsafe bitmap recycle, and bound canvas image decoding",
+  "buildDate": "2026-12-04 06:21 UTC",
   "downloadUrl": "https://github.com/ayushmanchakraborty254-create/Graphite/releases/download/latest/Graphite-v1.0.0.apk"
 }
