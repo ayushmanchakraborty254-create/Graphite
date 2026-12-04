@@ -1,8 +1,8 @@
 {
-  "versionCode": 122,
+  "versionCode": 124,
   "versionName": "1.0.0",
-  "commitSha": "da2d564",
-  "commitMessage": "fix: harden PDF renderer cleanup, remove unsafe bitmap recycle, and bound canvas image decoding",
-  "buildDate": "2026-12-04 06:21 UTC",
+  "commitSha": "b2b6450",
+  "commitMessage": "Harden startup crash guard, Safe Mode bypass, and root UI shapes",
+  "buildDate": "2026-12-04 15:16 UTC",
   "downloadUrl": "https://github.com/ayushmanchakraborty254-create/Graphite/releases/download/latest/Graphite-v1.0.0.apk"
 }
