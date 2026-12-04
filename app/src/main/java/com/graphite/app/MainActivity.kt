@@ -60,7 +60,12 @@ import androidx.compose.material3.IconButton
 import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.graphite.app.feature.workspace.QuickDocumentSwitcherDialog
 import com.graphite.app.feature.workspace.VoiceNotebookScreen
 import com.graphite.app.feature.workspace.model.SplitLayoutOrientation
@@ -106,6 +111,88 @@ class MainActivity : ComponentActivity() {
         setContent {
 
             GraphiteTheme {
+                var isSafeModeActive by remember {
+                    mutableStateOf(GraphiteApplication.instance.consecutiveCrashCount >= 2)
+                }
+                var pendingCrashReport by remember {
+                    mutableStateOf(GraphiteApplication.instance.lastCrashReport)
+                }
+
+                if (isSafeModeActive) {
+                    SafeModeRecoveryScreen(
+                        crashReport = pendingCrashReport ?: "No stack trace captured.",
+                        onContinueNormally = {
+                            GraphiteApplication.instance.markLaunchHealthy()
+                            isSafeModeActive = false
+                        },
+                        onClearCacheAndContinue = {
+                            GraphiteApplication.instance.clearTemporaryCachesSafely()
+                            GraphiteApplication.instance.markLaunchHealthy()
+                            GraphiteApplication.instance.clearLastCrashReport()
+                            pendingCrashReport = null
+                            isSafeModeActive = false
+                        }
+                    )
+                    return@GraphiteTheme
+                }
+
+                LaunchedEffect(Unit) {
+                    kotlinx.coroutines.delay(5_000L)
+                    GraphiteApplication.instance.markLaunchHealthy()
+                }
+
+                val capturedReport = pendingCrashReport
+                if (!capturedReport.isNullOrBlank()) {
+                    val clipboardManager = androidx.compose.ui.platform.LocalClipboardManager.current
+                    val ctx = androidx.compose.ui.platform.LocalContext.current
+                    androidx.compose.material3.AlertDialog(
+                        onDismissRequest = {
+                            GraphiteApplication.instance.clearLastCrashReport()
+                            pendingCrashReport = null
+                        },
+                        containerColor = Color(0xFF1A1A20),
+                        titleContentColor = Color.White,
+                        textContentColor = Color(0xFFDDDDDD),
+                        title = { androidx.compose.material3.Text("Previous Crash Log Saved") },
+                        text = {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(200.dp)
+                                    .verticalScroll(androidx.compose.foundation.rememberScrollState())
+                            ) {
+                                androidx.compose.material3.Text(
+                                    text = capturedReport,
+                                    fontSize = 11.sp,
+                                    color = Color(0xFFFFB4AB)
+                                )
+                            }
+                        },
+                        confirmButton = {
+                            androidx.compose.material3.TextButton(
+                                onClick = {
+                                    clipboardManager.setText(androidx.compose.ui.text.AnnotatedString(capturedReport))
+                                    Toast.makeText(ctx, "Crash log copied", Toast.LENGTH_SHORT).show()
+                                    GraphiteApplication.instance.clearLastCrashReport()
+                                    pendingCrashReport = null
+                                }
+                            ) {
+                                androidx.compose.material3.Text("Copy & Dismiss", color = Color(0xFFFF7A30))
+                            }
+                        },
+                        dismissButton = {
+                            androidx.compose.material3.TextButton(
+                                onClick = {
+                                    GraphiteApplication.instance.clearLastCrashReport()
+                                    pendingCrashReport = null
+                                }
+                            ) {
+                                androidx.compose.material3.Text("Dismiss", color = Color.LightGray)
+                            }
+                        }
+                    )
+                }
+
                 var currentDestination by remember {
                     mutableStateOf<ActiveDestination>(ActiveDestination.MainTab(NavigationTab.RECENT))
                 }
@@ -673,6 +760,79 @@ private fun SplitPaneDocScreen(
                     onSwitchDocument = onSwitchDocument
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun SafeModeRecoveryScreen(
+    crashReport: String,
+    onContinueNormally: () -> Unit,
+    onClearCacheAndContinue: () -> Unit
+) {
+    val clipboardManager = androidx.compose.ui.platform.LocalClipboardManager.current
+    val context = androidx.compose.ui.platform.LocalContext.current
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(GraphiteBlack)
+            .systemBarsPadding()
+            .padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        androidx.compose.material3.Text(
+            text = "Graphite Safe Mode",
+            color = Color.White,
+            fontSize = 22.sp
+        )
+        androidx.compose.material3.Text(
+            text = "Graphite detected repeated crashes. Your notes and folders are safe on disk. Copy the diagnostic log below or clear temporary caches to continue studying.",
+            color = Color(0xFFCCCCCC),
+            fontSize = 13.sp
+        )
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color(0xFF141418))
+                .border(1.dp, Color(0xFF2D2D35), RoundedCornerShape(12.dp))
+                .padding(12.dp)
+                .verticalScroll(rememberScrollState())
+        ) {
+            androidx.compose.material3.Text(
+                text = crashReport,
+                color = Color(0xFFFFB4AB),
+                fontSize = 11.sp
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            androidx.compose.material3.OutlinedButton(
+                onClick = {
+                    clipboardManager.setText(androidx.compose.ui.text.AnnotatedString(crashReport))
+                    Toast.makeText(context, "Crash log copied", Toast.LENGTH_SHORT).show()
+                },
+                modifier = Modifier.weight(1f)
+            ) {
+                androidx.compose.material3.Text("Copy Crash Log", color = Color.White)
+            }
+            androidx.compose.material3.Button(
+                onClick = onClearCacheAndContinue,
+                colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = Color(0xFFFF7A30)),
+                modifier = Modifier.weight(1f)
+            ) {
+                androidx.compose.material3.Text("Clear Cache & Open", color = Color.White)
+            }
+        }
+        androidx.compose.material3.TextButton(
+            onClick = onContinueNormally,
+            modifier = Modifier.align(Alignment.CenterHorizontally)
+        ) {
+            androidx.compose.material3.Text("Continue Without Clearing Cache", color = Color(0xFFAAAAAA))
         }
     }
 }

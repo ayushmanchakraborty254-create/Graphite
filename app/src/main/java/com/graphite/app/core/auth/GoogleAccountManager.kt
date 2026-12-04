@@ -78,14 +78,14 @@ class GoogleAccountManager(
                                 CoroutineScope(Dispatchers.IO).launch {
                                     try {
                                         supabaseAuthManager.signInWithGoogleIdToken(freshToken)
-                                    } catch (_: Exception) {}
+                                    } catch (_: Throwable) {}
                                 }
                             }
                         }
                     }
                 }
             }
-        } catch (_: Exception) {}
+        } catch (_: Throwable) {}
     }
 
     fun hasActiveSession(): Boolean = _currentUser.value != null || _isGuestMode.value
@@ -128,7 +128,7 @@ class GoogleAccountManager(
             graphiteRepository.setActiveUser(email)
             try {
                 com.graphite.app.GraphiteApplication.instance.googleDriveManager.saveAuthorizedAccount(email)
-            } catch (_: Exception) {}
+            } catch (_: Throwable) {}
 
             if (supabaseAuthManager?.isAuthenticated() == false) {
                 val deterministicUuid = java.util.UUID.nameUUIDFromBytes(email.toByteArray()).toString()
@@ -208,7 +208,7 @@ class GoogleAccountManager(
             graphiteRepository.setActiveUser(email)
             try {
                 com.graphite.app.GraphiteApplication.instance.googleDriveManager.saveAuthorizedAccount(email)
-            } catch (_: Exception) {}
+            } catch (_: Throwable) {}
 
             // Automatically bridge to Supabase Auth under the hood so RLS is authenticated
             if (supabaseAuthManager != null) {

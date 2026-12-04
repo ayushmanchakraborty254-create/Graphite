@@ -213,17 +213,37 @@ private fun CoverImageView(filePath: String, fallbackTitle: String) {
     }
 
     LaunchedEffect(filePath) {
-        try {
-            val file = File(filePath)
-            if (file.exists()) {
-                val bmp = BitmapFactory.decodeFile(file.absolutePath)
-                bitmap = bmp
+        bitmap = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                val file = File(filePath)
+                if (!file.exists() || !file.canRead()) return@withContext null
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(file.absolutePath, bounds)
+                val origW = bounds.outWidth
+                val origH = bounds.outHeight
+                if (origW <= 0 || origH <= 0) return@withContext null
+
+                var sampleSize = 1
+                val maxDim = 640
+                while ((origW / sampleSize) > maxDim || (origH / sampleSize) > maxDim) {
+                    sampleSize *= 2
+                }
+
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = sampleSize
+                    inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
+                }
+                BitmapFactory.decodeFile(file.absolutePath, opts)?.takeIf {
+                    !it.isRecycled && it.width > 0 && it.height > 0
+                }
+            } catch (_: Throwable) {
+                null
             }
-        } catch (_: Exception) {}
+        }
     }
 
     val bmp = bitmap
-    if (bmp != null) {
+    if (bmp != null && !bmp.isRecycled && bmp.width > 0 && bmp.height > 0) {
         Image(
             bitmap = bmp.asImageBitmap(),
             contentDescription = fallbackTitle,

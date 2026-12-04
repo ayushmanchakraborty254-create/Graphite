@@ -26,8 +26,8 @@ import java.io.File
  * Eliminates repeated disk I/O and PdfRenderer recreation during list/grid scrolling.
  */
 object PdfThumbnailHelper {
-    // 60-entry LRU cache in RAM (~30-40 MB max for thumbnail-size bitmaps)
-    private val memoryCache = object : LruCache<String, Bitmap>(60) {
+    // 24 MB LRU cache in RAM (sizeOf returns KB) for thumbnail-size bitmaps
+    private val memoryCache = object : LruCache<String, Bitmap>(24 * 1024) {
         override fun sizeOf(key: String, bitmap: Bitmap): Int {
             return (bitmap.byteCount / 1024).coerceAtLeast(1)
         }
@@ -96,7 +96,7 @@ object PdfThumbnailHelper {
                     }
                 }
             }
-        } catch (_: Exception) {}
+        } catch (_: Throwable) {}
         null
     }
 }
@@ -127,7 +127,7 @@ fun PdfPageThumbnail(
     }
 
     val currentBmp = bitmap
-    if (currentBmp != null && !currentBmp.isRecycled) {
+    if (currentBmp != null && !currentBmp.isRecycled && currentBmp.width > 0 && currentBmp.height > 0) {
         Image(
             bitmap = currentBmp.asImageBitmap(),
             contentDescription = "PDF Page Thumbnail",
@@ -148,8 +148,8 @@ fun PdfPageThumbnail(
  * Eliminates repeated disk I/O and BitmapFactory decoding during list/grid scrolling.
  */
 object ImageThumbnailHelper {
-    // 60-entry LRU cache in RAM (~30-40 MB max for thumbnail-size bitmaps)
-    private val memoryCache = object : LruCache<String, Bitmap>(60) {
+    // 24 MB LRU cache in RAM (sizeOf returns KB) for thumbnail-size bitmaps
+    private val memoryCache = object : LruCache<String, Bitmap>(24 * 1024) {
         override fun sizeOf(key: String, bitmap: Bitmap): Int {
             return (bitmap.byteCount / 1024).coerceAtLeast(1)
         }
@@ -212,7 +212,7 @@ object ImageThumbnailHelper {
                 putInCache(filePath, decoded)
                 return@withContext decoded
             }
-        } catch (_: Exception) {}
+        } catch (_: Throwable) {}
         null
     }
 }
@@ -243,7 +243,7 @@ fun ImagePageThumbnail(
     }
 
     val currentBmp = bitmap
-    if (currentBmp != null && !currentBmp.isRecycled) {
+    if (currentBmp != null && !currentBmp.isRecycled && currentBmp.width > 0 && currentBmp.height > 0) {
         Image(
             bitmap = currentBmp.asImageBitmap(),
             contentDescription = "Image Note Thumbnail",

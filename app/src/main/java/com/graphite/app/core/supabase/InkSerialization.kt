@@ -31,20 +31,24 @@ object InkSerialization {
     private val json = Json { ignoreUnknownKeys = true }
 
     fun serializeStrokes(strokes: List<InkStroke>): String {
-        val serialized = strokes.map { s ->
-            SerializedInkStroke(
-                id = s.id,
-                points = s.points.map { p ->
-                    SerializedInkPoint(p.x, p.y, p.pressure, p.timestamp)
-                },
-                baseWidth = s.baseWidth,
-                colorArgb = s.color.value.toLong(),
-                toolType = s.toolType.name,
-                pageIndex = s.pageIndex,
-                isCanonical = s.isCanonical
-            )
+        return try {
+            val serialized = strokes.map { s ->
+                SerializedInkStroke(
+                    id = s.id,
+                    points = s.points.map { p ->
+                        SerializedInkPoint(p.x, p.y, p.pressure, p.timestamp)
+                    },
+                    baseWidth = s.baseWidth,
+                    colorArgb = s.color.value.toLong(),
+                    toolType = s.toolType.name,
+                    pageIndex = s.pageIndex,
+                    isCanonical = s.isCanonical
+                )
+            }
+            json.encodeToString(serialized)
+        } catch (_: Throwable) {
+            "[]"
         }
-        return json.encodeToString(serialized)
     }
 
     fun deserializeStrokes(jsonString: String): List<InkStroke> {
@@ -61,14 +65,14 @@ object InkSerialization {
                     color = Color(s.colorArgb.toULong()),
                     toolType = try {
                         InkToolType.valueOf(s.toolType)
-                    } catch (_: Exception) {
+                    } catch (_: Throwable) {
                         InkToolType.PEN
                     },
                     pageIndex = s.pageIndex,
                     isCanonical = s.isCanonical
                 )
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             emptyList()
         }
     }

@@ -193,7 +193,10 @@ class SupabaseAuthManager(
     }
 
     suspend fun signInWithGoogleIdToken(idToken: String): Result<SupabaseSession> = withContext(ioDispatcher) {
-        _authState.value = SupabaseAuthState.Loading
+        val previousSession = currentSession
+        if (previousSession == null) {
+            _authState.value = SupabaseAuthState.Loading
+        }
         try {
             val payload = buildJsonObject {
                 put("provider", "google")
@@ -207,10 +210,19 @@ class SupabaseAuthManager(
                 .post(payload.toRequestBody("application/json".toMediaType()))
                 .build()
 
-            executeAuthRequest(request)
-        } catch (e: Exception) {
-            _authState.value = SupabaseAuthState.Error(e.message ?: "Google authentication with Supabase failed")
-            Result.failure(e)
+            val res = executeAuthRequest(request)
+            if (res.isFailure && previousSession != null && _authState.value !is SupabaseAuthState.Unauthenticated) {
+                _authState.value = SupabaseAuthState.Authenticated(previousSession)
+            }
+            res
+        } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException) throw t
+            if (previousSession != null) {
+                _authState.value = SupabaseAuthState.Authenticated(previousSession)
+            } else {
+                _authState.value = SupabaseAuthState.Error(t.message ?: "Google authentication with Supabase failed")
+            }
+            Result.failure(if (t is Exception) t else RuntimeException(t))
         }
     }
 

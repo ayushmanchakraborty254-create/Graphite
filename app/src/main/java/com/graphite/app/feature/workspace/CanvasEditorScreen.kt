@@ -746,7 +746,7 @@ fun CanvasEditorScreen(
                                 totalPages = maxOf(totalPages, parsed.pageOrSlideCount)
                             }
                         }
-                    } catch (_: Exception) {}
+                    } catch (_: Throwable) {}
                 }
             }
         }
@@ -756,6 +756,10 @@ fun CanvasEditorScreen(
     LaunchedEffect(currentPageIndex, pdfPageCount) {
         val path = notebook?.filePath
         if (!path.isNullOrBlank() && File(path).extension.equals("pdf", ignoreCase = true)) {
+            // Bound RAM usage during long study sessions by evicting far-away pages (never manual .recycle() mid-draw)
+            val farPages = pdfBitmaps.keys.filter { kotlin.math.abs(it - currentPageIndex) > 4 }
+            farPages.forEach { pdfBitmaps.remove(it) }
+
             val file = File(path)
             if (file.exists() && pdfPageCount > 0) {
                 withContext(Dispatchers.IO) {
@@ -777,8 +781,8 @@ fun CanvasEditorScreen(
                             if (!isActive) break
                             val page = renderer.openPage(p)
                             val targetScale = (1800f / page.width.toFloat()).coerceIn(2.2f, 3.2f)
-                            val w = (page.width * targetScale).toInt()
-                            val h = (page.height * targetScale).toInt()
+                            val w = (page.width * targetScale).toInt().coerceAtLeast(1)
+                            val h = (page.height * targetScale).toInt().coerceAtLeast(1)
                             val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                             val canvas = android.graphics.Canvas(bmp)
                             canvas.drawColor(android.graphics.Color.WHITE)
@@ -795,7 +799,7 @@ fun CanvasEditorScreen(
 
                         renderer.close()
                         pfd.close()
-                    } catch (_: Exception) {}
+                    } catch (_: Throwable) {}
                 }
             }
         }
@@ -830,7 +834,7 @@ fun CanvasEditorScreen(
                         }
                         renderer.close()
                         pfd.close()
-                    } catch (_: Exception) {}
+                    } catch (_: Throwable) {}
                 }
             }
         }
@@ -847,15 +851,14 @@ fun CanvasEditorScreen(
                     }
                 }
                 recorder.stopPlayback()
-            } catch (_: Exception) {}
+            } catch (_: Throwable) {}
 
-            pdfBitmaps.values.forEach { it.recycle() }
+            // Clear references so ART/RenderThread releases bitmaps safely after Crossfade finishes
             pdfBitmaps.clear()
-            pageThumbnails.values.forEach { it.recycle() }
             pageThumbnails.clear()
             try {
                 com.graphite.app.GraphiteApplication.instance.supabaseSyncManager.triggerAutoSync(debounceMs = 0L)
-            } catch (_: Exception) {}
+            } catch (_: Throwable) {}
         }
     }
 
@@ -1115,7 +1118,7 @@ fun CanvasEditorScreen(
                             Box(modifier = Modifier.fillMaxSize()) {
                                 // Layer A: Document content
                             val pageBmp = pdfBitmaps[pageIdx]
-                            if (pageBmp != null) {
+                            if (pageBmp != null && !pageBmp.isRecycled && pageBmp.width > 0 && pageBmp.height > 0) {
                                 Image(
                                     bitmap = pageBmp.asImageBitmap(),
                                     contentDescription = "PDF Page ${pageIdx + 1}",
@@ -4356,7 +4359,7 @@ fun CanvasEditorScreen(
                                                 )
                                             ) {
                                                 Box(modifier = Modifier.fillMaxSize()) {
-                                                    if (thumb != null) {
+                                                    if (thumb != null && !thumb.isRecycled && thumb.width > 0 && thumb.height > 0) {
                                                         Image(
                                                             bitmap = thumb.asImageBitmap(),
                                                             contentDescription = "Page ${pageIdx + 1}",

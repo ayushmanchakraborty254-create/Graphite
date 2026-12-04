@@ -65,10 +65,19 @@ object GraphiteRepository {
     private val _books = MutableStateFlow<List<Book>>(emptyList())
     val books: StateFlow<List<Book>> = _books.asStateFlow()
 
+    private val repoLock = Any()
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val storageScope = CoroutineScope(
+        kotlinx.coroutines.SupervisorJob() + Dispatchers.IO.limitedParallelism(1)
+    )
+    private val saveGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+
     // Isolated notebook, book, and folder collections partitioned by user ID to guarantee strict multi-user privacy
     private val userNotebooksMap = mutableMapOf<String, MutableList<NotebookItem>>()
     private val userBooksMap = mutableMapOf<String, MutableList<Book>>()
     private val userFoldersMap = mutableMapOf<String, MutableList<FolderItem>>()
+    @Volatile
     private var activeUserId: String? = null
 
     private val _notebooks = MutableStateFlow<List<NotebookItem>>(emptyList())
@@ -88,52 +97,69 @@ object GraphiteRepository {
      * clears notebooks, books, and folders completely.
      */
     fun setActiveUser(userId: String?) {
-        activeUserId = userId
+        var didChangeOnSwitch = false
+        synchronized(repoLock) {
+            activeUserId = userId
+
+            if (userId == null) {
+                // Unauthenticated state: completely clear visible notebooks, books, and folders!
+                _notebooks.value = emptyList()
+                _books.value = emptyList()
+                _folders.value = emptyList()
+                _stats.update {
+                    it.copy(notesCount = 0, totalBooks = 0)
+                }
+            } else {
+                val currentUid = userId
+
+                // 1. Partitioned Notes: Load notes strictly for currentUid (NEVER migrate notes across accounts)
+                val userNotes = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
+                for (i in userNotes.indices) {
+                    if (userNotes[i].folderId == "my_notes") {
+                        userNotes[i] = userNotes[i].copy(folderId = "unfiled")
+                        didChangeOnSwitch = true
+                    }
+                }
+                if (cleanNotebookDuplicatesAndGhostsLocked(currentUid)) {
+                    didChangeOnSwitch = true
+                }
+                _notebooks.value = userNotes.filter { !it.isDeleted }
+
+                // 2. Partitioned Books: Load books strictly for currentUid (NEVER migrate books across accounts)
+                val userBooks = userBooksMap.getOrPut(currentUid) { mutableListOf() }
+                _books.value = userBooks.toList()
+                if (cleanBookDuplicatesAndGhostsLocked()) {
+                    didChangeOnSwitch = true
+                }
+
+                // 3. Partitioned Folders: Strictly isolate folders per account (no mock folders bleeding across accounts)
+                val userFolders = userFoldersMap.getOrPut(currentUid) { mutableListOf() }
+                if (userFolders.removeAll { it.id == "my_notes" || it.id == "lectures" || it.id == "projects" }) {
+                    didChangeOnSwitch = true
+                }
+                if (userFoldersMap["default"]?.removeAll { it.id == "my_notes" || it.id == "lectures" || it.id == "projects" } == true) {
+                    didChangeOnSwitch = true
+                }
+                _folders.value = userFolders.filter { !it.isDeleted }
+
+                _stats.update {
+                    it.copy(
+                        notesCount = _notebooks.value.size,
+                        totalBooks = _books.value.size
+                    )
+                }
+            }
+        }
 
         if (userId == null) {
-            // Unauthenticated state: completely clear visible notebooks, books, and folders!
-            _notebooks.value = emptyList()
-            _books.value = emptyList()
-            _folders.value = emptyList()
-            _stats.update {
-                it.copy(notesCount = 0, totalBooks = 0)
-            }
             try {
                 com.graphite.app.GraphiteApplication.instance.googleDriveManager.clearAccountFolderState()
             } catch (_: Throwable) {}
             return
         }
-
-        val currentUid = userId
-
-        // 1. Partitioned Notes: Load notes strictly for currentUid (NEVER migrate notes across accounts)
-        val userNotes = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
-        for (i in userNotes.indices) {
-            if (userNotes[i].folderId == "my_notes") {
-                userNotes[i] = userNotes[i].copy(folderId = "unfiled")
-            }
+        if (didChangeOnSwitch) {
+            saveToDisk()
         }
-        cleanNotebookDuplicatesAndGhosts(currentUid)
-        _notebooks.value = userNotes.filter { !it.isDeleted }
-
-        // 2. Partitioned Books: Load books strictly for currentUid (NEVER migrate books across accounts)
-        val userBooks = userBooksMap.getOrPut(currentUid) { mutableListOf() }
-        _books.value = userBooks.toList()
-        cleanBookDuplicatesAndGhosts()
-
-        // 3. Partitioned Folders: Strictly isolate folders per account (no mock folders bleeding across accounts)
-        val userFolders = userFoldersMap.getOrPut(currentUid) { mutableListOf() }
-        userFolders.removeAll { it.id == "my_notes" || it.id == "lectures" || it.id == "projects" }
-        userFoldersMap["default"]?.removeAll { it.id == "my_notes" || it.id == "lectures" || it.id == "projects" }
-        _folders.value = userFolders.filter { !it.isDeleted }
-
-        _stats.update {
-            it.copy(
-                notesCount = _notebooks.value.size,
-                totalBooks = _books.value.size
-            )
-        }
-        saveToDisk()
     }
 
     /**
@@ -147,30 +173,36 @@ object GraphiteRepository {
      * Completely resets all in-memory repository state for testing.
      */
     fun clearAllDataForTesting() {
-        userNotebooksMap.clear()
-        userBooksMap.clear()
-        userFoldersMap.clear()
-        _notebooks.value = emptyList()
-        _books.value = emptyList()
-        _folders.value = emptyList()
-        activeUserId = null
-        _stats.value = ReadingStats(totalHoursRead = 0.0f, totalBooks = 0, notesCount = 0)
+        synchronized(repoLock) {
+            userNotebooksMap.clear()
+            userBooksMap.clear()
+            userFoldersMap.clear()
+            _notebooks.value = emptyList()
+            _books.value = emptyList()
+            _folders.value = emptyList()
+            activeUserId = null
+            _stats.value = ReadingStats(totalHoursRead = 0.0f, totalBooks = 0, notesCount = 0)
+        }
     }
 
     fun updateNotebookDriveStatus(notebookId: String, driveFileId: String?, isUploaded: Boolean = true) {
-        val currentUid = activeUserId ?: "guest"
-        val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
-        val idx = userList.indexOfFirst { it.id == notebookId }
-        if (idx != -1) {
-            val updated = userList[idx].copy(
-                driveFileId = driveFileId,
-                isUploadedToDrive = isUploaded,
-                updatedAtMillis = System.currentTimeMillis()
-            )
-            userList[idx] = updated
-            _notebooks.value = userList.filter { !it.isDeleted }
-            saveToDisk()
+        var changed = false
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "guest"
+            val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
+            val idx = userList.indexOfFirst { it.id == notebookId }
+            if (idx != -1) {
+                val updated = userList[idx].copy(
+                    driveFileId = driveFileId,
+                    isUploadedToDrive = isUploaded,
+                    updatedAtMillis = System.currentTimeMillis()
+                )
+                userList[idx] = updated
+                _notebooks.value = userList.filter { !it.isDeleted }
+                changed = true
+            }
         }
+        if (changed) saveToDisk()
     }
 
     fun getBook(id: String): Book? = _books.value.find { it.id == id }
@@ -225,88 +257,102 @@ object GraphiteRepository {
     }
 
     fun toggleBookmarkBook(id: String) {
-        val currentUid = activeUserId ?: "guest"
-        val userBookList = userBooksMap.getOrPut(currentUid) { mutableListOf() }
-        for (i in userBookList.indices) {
-            if (userBookList[i].id == id) {
-                userBookList[i] = userBookList[i].copy(isBookmarked = !userBookList[i].isBookmarked)
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "guest"
+            val userBookList = userBooksMap.getOrPut(currentUid) { mutableListOf() }
+            for (i in userBookList.indices) {
+                if (userBookList[i].id == id) {
+                    userBookList[i] = userBookList[i].copy(isBookmarked = !userBookList[i].isBookmarked)
+                }
             }
+            _books.value = userBookList.toList()
         }
-        _books.value = userBookList.toList()
         saveToDisk()
     }
 
     fun toggleFavoriteBook(id: String) {
-        val currentUid = activeUserId ?: "guest"
-        val userBookList = userBooksMap.getOrPut(currentUid) { mutableListOf() }
-        for (i in userBookList.indices) {
-            if (userBookList[i].id == id) {
-                userBookList[i] = userBookList[i].copy(isFavorite = !userBookList[i].isFavorite)
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "guest"
+            val userBookList = userBooksMap.getOrPut(currentUid) { mutableListOf() }
+            for (i in userBookList.indices) {
+                if (userBookList[i].id == id) {
+                    userBookList[i] = userBookList[i].copy(isFavorite = !userBookList[i].isFavorite)
+                }
             }
+            _books.value = userBookList.toList()
         }
-        _books.value = userBookList.toList()
         saveToDisk()
     }
 
     fun deleteBook(id: String) {
-        val currentUid = activeUserId ?: "guest"
-        val userBookList = userBooksMap.getOrPut(currentUid) { mutableListOf() }
-        val currentBook = userBookList.find { it.id == id }
-        currentBook?.filePath?.let { path ->
+        var filePathToDelete: String? = null
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "guest"
+            val userBookList = userBooksMap.getOrPut(currentUid) { mutableListOf() }
+            val currentBook = userBookList.find { it.id == id }
+            filePathToDelete = currentBook?.filePath
+            userBookList.removeAll { it.id == id }
+            _books.value = userBookList.toList()
+            _stats.update { it.copy(totalBooks = _books.value.size) }
+        }
+        filePathToDelete?.let { path ->
             try {
                 val f = File(path)
                 if (f.exists()) f.delete()
-            } catch (_: Exception) {}
+            } catch (_: Throwable) {}
         }
-        userBookList.removeAll { it.id == id }
-        _books.value = userBookList.toList()
-        _stats.update { it.copy(totalBooks = _books.value.size) }
         saveToDisk()
     }
 
     fun updateBookProgress(id: String, progress: Int) {
-        val currentUid = activeUserId ?: "guest"
-        val userBookList = userBooksMap.getOrPut(currentUid) { mutableListOf() }
-        for (i in userBookList.indices) {
-            if (userBookList[i].id == id) {
-                userBookList[i] = userBookList[i].copy(
-                    progressPercent = progress.coerceIn(0, 100),
-                    lastReadTimeMillis = System.currentTimeMillis(),
-                    hasBeenRead = true
-                )
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "guest"
+            val userBookList = userBooksMap.getOrPut(currentUid) { mutableListOf() }
+            for (i in userBookList.indices) {
+                if (userBookList[i].id == id) {
+                    userBookList[i] = userBookList[i].copy(
+                        progressPercent = progress.coerceIn(0, 100),
+                        lastReadTimeMillis = System.currentTimeMillis(),
+                        hasBeenRead = true
+                    )
+                }
             }
+            _books.value = userBookList.toList()
         }
-        _books.value = userBookList.toList()
         saveToDisk()
     }
 
     fun markBookAsRead(id: String) {
-        val currentUid = activeUserId ?: "guest"
-        val userBookList = userBooksMap.getOrPut(currentUid) { mutableListOf() }
-        for (i in userBookList.indices) {
-            if (userBookList[i].id == id) {
-                userBookList[i] = userBookList[i].copy(
-                    hasBeenRead = true,
-                    lastReadTimeMillis = System.currentTimeMillis()
-                )
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "guest"
+            val userBookList = userBooksMap.getOrPut(currentUid) { mutableListOf() }
+            for (i in userBookList.indices) {
+                if (userBookList[i].id == id) {
+                    userBookList[i] = userBookList[i].copy(
+                        hasBeenRead = true,
+                        lastReadTimeMillis = System.currentTimeMillis()
+                    )
+                }
             }
+            _books.value = userBookList.toList()
         }
-        _books.value = userBookList.toList()
         saveToDisk()
     }
 
     fun removeBookFromRecents(id: String) {
-        val currentUid = activeUserId ?: "guest"
-        val userBookList = userBooksMap.getOrPut(currentUid) { mutableListOf() }
-        for (i in userBookList.indices) {
-            if (userBookList[i].id == id) {
-                userBookList[i] = userBookList[i].copy(
-                    hasBeenRead = false,
-                    lastReadTimeMillis = 0L
-                )
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "guest"
+            val userBookList = userBooksMap.getOrPut(currentUid) { mutableListOf() }
+            for (i in userBookList.indices) {
+                if (userBookList[i].id == id) {
+                    userBookList[i] = userBookList[i].copy(
+                        hasBeenRead = false,
+                        lastReadTimeMillis = 0L
+                    )
+                }
             }
+            _books.value = userBookList.toList()
         }
-        _books.value = userBookList.toList()
         saveToDisk()
     }
 
@@ -323,48 +369,52 @@ object GraphiteRepository {
     }
 
     fun addBook(book: Book): Book {
-        val currentUid = activeUserId ?: "guest"
-        val userBookList = userBooksMap.getOrPut(currentUid) { mutableListOf() }
-        val scopedBook = if (book.userId.isNullOrBlank()) book.copy(userId = currentUid) else book
-        val normalized = normalizeBookTitle(scopedBook.title)
-        val existingIndex = userBookList.indexOfFirst {
-            it.id == scopedBook.id ||
-            (scopedBook.driveFileId != null && it.driveFileId == scopedBook.driveFileId) ||
-            normalizeBookTitle(it.title) == normalized
-        }
         val resultingBook: Book
-        if (existingIndex >= 0) {
-            val existing = userBookList[existingIndex]
-            val updated = existing.copy(
-                filePath = scopedBook.filePath ?: existing.filePath,
-                driveFileId = scopedBook.driveFileId ?: existing.driveFileId,
-                driveFolderId = scopedBook.driveFolderId ?: existing.driveFolderId,
-                driveFolderName = scopedBook.driveFolderName ?: existing.driveFolderName,
-                mimeType = if (scopedBook.mimeType.isNotBlank()) scopedBook.mimeType else existing.mimeType,
-                content = if (scopedBook.content.isNotBlank()) scopedBook.content else existing.content,
-                totalChapters = if (scopedBook.totalChapters > 1) scopedBook.totalChapters else existing.totalChapters,
-                coverImagePath = scopedBook.coverImagePath ?: existing.coverImagePath,
-                rootDriveFolderId = scopedBook.rootDriveFolderId ?: existing.rootDriveFolderId,
-                hasBeenRead = scopedBook.hasBeenRead || existing.hasBeenRead
-            )
-            userBookList[existingIndex] = updated
-            resultingBook = updated
-        } else {
-            userBookList.add(0, scopedBook)
-            resultingBook = scopedBook
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "guest"
+            val userBookList = userBooksMap.getOrPut(currentUid) { mutableListOf() }
+            val scopedBook = if (book.userId.isNullOrBlank()) book.copy(userId = currentUid) else book
+            val normalized = normalizeBookTitle(scopedBook.title)
+            val existingIndex = userBookList.indexOfFirst {
+                it.id == scopedBook.id ||
+                (scopedBook.driveFileId != null && it.driveFileId == scopedBook.driveFileId) ||
+                normalizeBookTitle(it.title) == normalized
+            }
+            if (existingIndex >= 0) {
+                val existing = userBookList[existingIndex]
+                val updated = existing.copy(
+                    filePath = scopedBook.filePath ?: existing.filePath,
+                    driveFileId = scopedBook.driveFileId ?: existing.driveFileId,
+                    driveFolderId = scopedBook.driveFolderId ?: existing.driveFolderId,
+                    driveFolderName = scopedBook.driveFolderName ?: existing.driveFolderName,
+                    mimeType = if (scopedBook.mimeType.isNotBlank()) scopedBook.mimeType else existing.mimeType,
+                    content = if (scopedBook.content.isNotBlank()) scopedBook.content else existing.content,
+                    totalChapters = if (scopedBook.totalChapters > 1) scopedBook.totalChapters else existing.totalChapters,
+                    coverImagePath = scopedBook.coverImagePath ?: existing.coverImagePath,
+                    rootDriveFolderId = scopedBook.rootDriveFolderId ?: existing.rootDriveFolderId,
+                    hasBeenRead = scopedBook.hasBeenRead || existing.hasBeenRead
+                )
+                userBookList[existingIndex] = updated
+                resultingBook = updated
+            } else {
+                userBookList.add(0, scopedBook)
+                resultingBook = scopedBook
+            }
+            _books.value = userBookList.toList()
+            _stats.update { it.copy(totalBooks = _books.value.size) }
         }
-        _books.value = userBookList.toList()
-        _stats.update { it.copy(totalBooks = _books.value.size) }
         saveToDisk()
         return resultingBook
     }
 
     fun disambiguateNoteTitle(baseTitle: String): String {
-        val currentUid = activeUserId ?: "default"
-        val existingTitles = (userNotebooksMap[currentUid] ?: emptyList())
-            .filter { !it.isDeleted }
-            .map { it.title }
-            .toSet()
+        val existingTitles = synchronized(repoLock) {
+            val currentUid = activeUserId ?: "default"
+            (userNotebooksMap[currentUid] ?: emptyList())
+                .filter { !it.isDeleted }
+                .map { it.title }
+                .toSet()
+        }
         if (!existingTitles.contains(baseTitle)) return baseTitle
 
         var counter = 1
@@ -390,19 +440,22 @@ object GraphiteRepository {
     }
 
     fun addImportedNotebook(notebook: NotebookItem): NotebookItem {
-        val currentUid = activeUserId ?: "default"
-        val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
-        val disambiguatedTitle = disambiguateNoteTitle(notebook.title)
-        val finalNote = notebook.copy(
-            id = UUID.randomUUID().toString(),
-            userId = currentUid,
-            title = disambiguatedTitle,
-            createdAtMillis = System.currentTimeMillis(),
-            updatedAtMillis = System.currentTimeMillis()
-        )
-        userList.add(0, finalNote)
-        _notebooks.value = userList.filter { !it.isDeleted }
-        _stats.update { it.copy(notesCount = _notebooks.value.size) }
+        val finalNote: NotebookItem
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "default"
+            val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
+            val disambiguatedTitle = disambiguateNoteTitle(notebook.title)
+            finalNote = notebook.copy(
+                id = UUID.randomUUID().toString(),
+                userId = currentUid,
+                title = disambiguatedTitle,
+                createdAtMillis = System.currentTimeMillis(),
+                updatedAtMillis = System.currentTimeMillis()
+            )
+            userList.add(0, finalNote)
+            _notebooks.value = userList.filter { !it.isDeleted }
+            _stats.update { it.copy(notesCount = _notebooks.value.size) }
+        }
         saveToDisk()
         return finalNote
     }
@@ -421,301 +474,374 @@ object GraphiteRepository {
     ): NotebookItem {
         val now = System.currentTimeMillis()
         val formatter = SimpleDateFormat("dd/MM/yy hh:mm a", Locale.getDefault())
-        val currentUid = activeUserId ?: "default"
+        val newNotebook: NotebookItem
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "default"
+            newNotebook = NotebookItem(
+                id = customId,
+                userId = currentUid,
+                title = title,
+                folderId = folderId,
+                paperStyle = paperStyle,
+                mimeType = mimeType,
+                createdAtMillis = now,
+                updatedAtMillis = now,
+                updatedAtFormatted = formatter.format(Date(now)),
+                previewLines = initialPreviewLines ?: emptyList(),
+                cover = cover,
+                isLocked = !password.isNullOrBlank(),
+                password = password
+            )
 
-        val newNotebook = NotebookItem(
-            id = customId,
-            userId = currentUid,
-            title = title,
-            folderId = folderId,
-            paperStyle = paperStyle,
-            mimeType = mimeType,
-            createdAtMillis = now,
-            updatedAtMillis = now,
-            updatedAtFormatted = formatter.format(Date(now)),
-            previewLines = initialPreviewLines ?: emptyList(),
-            cover = cover,
-            isLocked = !password.isNullOrBlank(),
-            password = password
-        )
-
-        val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
-        userList.add(0, newNotebook)
-        _notebooks.value = userList.filter { !it.isDeleted }
-        _stats.update { it.copy(notesCount = _notebooks.value.size) }
+            val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
+            userList.add(0, newNotebook)
+            _notebooks.value = userList.filter { !it.isDeleted }
+            _stats.update { it.copy(notesCount = _notebooks.value.size) }
+        }
         saveToDisk()
         return newNotebook
     }
 
     fun updateNotebookId(oldId: String, newId: String) {
-        val currentUid = activeUserId ?: "default"
-        val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
-        val idx = userList.indexOfFirst { it.id == oldId }
-        if (idx != -1) {
-            val existing = userList[idx]
-            userList[idx] = existing.copy(id = newId)
-            _notebooks.value = userList.filter { !it.isDeleted }
-            saveToDisk()
+        var changed = false
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "default"
+            val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
+            val idx = userList.indexOfFirst { it.id == oldId }
+            if (idx != -1) {
+                val existing = userList[idx]
+                userList[idx] = existing.copy(id = newId)
+                _notebooks.value = userList.filter { !it.isDeleted }
+                changed = true
+            }
         }
+        if (changed) saveToDisk()
     }
 
     fun setNotebookPassword(id: String, password: String?) {
-        val currentUid = activeUserId ?: "default"
-        val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
-        val idx = userList.indexOfFirst { it.id == id }
-        if (idx != -1) {
-            val existing = userList[idx]
-            userList[idx] = existing.copy(
-                isLocked = !password.isNullOrBlank(),
-                password = password,
-                updatedAtMillis = System.currentTimeMillis()
-            )
-            _notebooks.value = userList.filter { !it.isDeleted }
-            saveToDisk()
+        var changed = false
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "default"
+            val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
+            val idx = userList.indexOfFirst { it.id == id }
+            if (idx != -1) {
+                val existing = userList[idx]
+                userList[idx] = existing.copy(
+                    isLocked = !password.isNullOrBlank(),
+                    password = password,
+                    updatedAtMillis = System.currentTimeMillis()
+                )
+                _notebooks.value = userList.filter { !it.isDeleted }
+                changed = true
+            }
         }
+        if (changed) saveToDisk()
     }
 
     fun updateTextNotebook(id: String, title: String, lines: List<String>) {
         val now = System.currentTimeMillis()
         val formatter = SimpleDateFormat("dd/MM/yy hh:mm a", Locale.getDefault())
-        val currentUid = activeUserId ?: "default"
-        val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
-        val index = userList.indexOfFirst { it.id == id }
-        if (index != -1) {
-            val existing = userList[index]
-            val updated = existing.copy(
-                title = title,
-                previewLines = lines,
-                updatedAtMillis = now,
-                updatedAtFormatted = formatter.format(Date(now)),
-                version = existing.version + 1
-            )
-            userList[index] = updated
-            _notebooks.value = userList.filter { !it.isDeleted }
+        var changed = false
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "default"
+            val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
+            val index = userList.indexOfFirst { it.id == id }
+            if (index != -1) {
+                val existing = userList[index]
+                val updated = existing.copy(
+                    title = title,
+                    previewLines = lines,
+                    updatedAtMillis = now,
+                    updatedAtFormatted = formatter.format(Date(now)),
+                    version = existing.version + 1
+                )
+                userList[index] = updated
+                _notebooks.value = userList.filter { !it.isDeleted }
+                changed = true
+            }
+        }
+        if (changed) {
             saveToDisk()
             try {
                 com.graphite.app.GraphiteApplication.instance.supabaseSyncManager.triggerAutoSync(debounceMs = 500L)
-            } catch (_: Exception) {}
+            } catch (_: Throwable) {}
         }
     }
 
     fun updateNotebookStrokes(id: String, strokes: List<InkStroke>) {
         val now = System.currentTimeMillis()
         val formatter = SimpleDateFormat("dd/MM/yy hh:mm a", Locale.getDefault())
-        val currentUid = activeUserId ?: "default"
-        val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
+        var changed = false
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "default"
+            val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
 
-        val index = userList.indexOfFirst { it.id == id }
-        if (index != -1) {
-            val existing = userList[index]
-            val updated = existing.copy(
-                initialStrokes = strokes,
-                updatedAtMillis = now,
-                updatedAtFormatted = formatter.format(Date(now)),
-                version = existing.version + 1
-            )
-            userList[index] = updated
-            _notebooks.value = userList.filter { !it.isDeleted }
-            saveToDisk()
+            val index = userList.indexOfFirst { it.id == id }
+            if (index != -1) {
+                val existing = userList[index]
+                val updated = existing.copy(
+                    initialStrokes = strokes,
+                    updatedAtMillis = now,
+                    updatedAtFormatted = formatter.format(Date(now)),
+                    version = existing.version + 1
+                )
+                userList[index] = updated
+                _notebooks.value = userList.filter { !it.isDeleted }
+                changed = true
+            }
         }
+        if (changed) saveToDisk()
     }
 
     fun updateNotebookLines(id: String, lines: List<String>) {
         val now = System.currentTimeMillis()
         val formatter = SimpleDateFormat("dd/MM/yy hh:mm a", Locale.getDefault())
-        val currentUid = activeUserId ?: "default"
-        val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
+        var changed = false
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "default"
+            val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
 
-        val index = userList.indexOfFirst { it.id == id }
-        if (index != -1) {
-            val existing = userList[index]
-            val updated = existing.copy(
-                previewLines = lines,
-                updatedAtMillis = now,
-                updatedAtFormatted = formatter.format(Date(now)),
-                version = existing.version + 1
-            )
-            userList[index] = updated
-            _notebooks.value = userList.filter { !it.isDeleted }
-            saveToDisk()
+            val index = userList.indexOfFirst { it.id == id }
+            if (index != -1) {
+                val existing = userList[index]
+                val updated = existing.copy(
+                    previewLines = lines,
+                    updatedAtMillis = now,
+                    updatedAtFormatted = formatter.format(Date(now)),
+                    version = existing.version + 1
+                )
+                userList[index] = updated
+                _notebooks.value = userList.filter { !it.isDeleted }
+                changed = true
+            }
         }
+        if (changed) saveToDisk()
     }
 
     fun updateNotebookCover(id: String, cover: NotebookCover) {
         val now = System.currentTimeMillis()
         val formatter = SimpleDateFormat("dd/MM/yy hh:mm a", Locale.getDefault())
-        val currentUid = activeUserId ?: "default"
-        val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
-        val index = userList.indexOfFirst { it.id == id }
-        if (index != -1) {
-            val existing = userList[index]
-            val updated = existing.copy(
-                cover = cover,
-                updatedAtMillis = now,
-                updatedAtFormatted = formatter.format(Date(now)),
-                version = existing.version + 1
-            )
-            userList[index] = updated
-            _notebooks.value = userList.filter { !it.isDeleted }
+        var changed = false
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "default"
+            val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
+            val index = userList.indexOfFirst { it.id == id }
+            if (index != -1) {
+                val existing = userList[index]
+                val updated = existing.copy(
+                    cover = cover,
+                    updatedAtMillis = now,
+                    updatedAtFormatted = formatter.format(Date(now)),
+                    version = existing.version + 1
+                )
+                userList[index] = updated
+                _notebooks.value = userList.filter { !it.isDeleted }
+                changed = true
+            }
+        }
+        if (changed) {
             saveToDisk()
             try {
                 com.graphite.app.GraphiteApplication.instance.supabaseSyncManager.triggerAutoSync(debounceMs = 500L)
-            } catch (_: Exception) {}
+            } catch (_: Throwable) {}
         }
     }
 
     fun updateNotebookFilePath(id: String, filePath: String, mimeType: String? = null) {
-        val currentUid = activeUserId ?: "default"
-        val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
-        val index = userList.indexOfFirst { it.id == id }
-        if (index != -1) {
-            val existing = userList[index]
-            val updated = existing.copy(
-                filePath = filePath,
-                mimeType = mimeType ?: existing.mimeType,
-                updatedAtMillis = System.currentTimeMillis()
-            )
-            userList[index] = updated
-            _notebooks.value = userList.filter { !it.isDeleted }
-            saveToDisk()
+        var changed = false
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "default"
+            val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
+            val index = userList.indexOfFirst { it.id == id }
+            if (index != -1) {
+                val existing = userList[index]
+                val updated = existing.copy(
+                    filePath = filePath,
+                    mimeType = mimeType ?: existing.mimeType,
+                    updatedAtMillis = System.currentTimeMillis()
+                )
+                userList[index] = updated
+                _notebooks.value = userList.filter { !it.isDeleted }
+                changed = true
+            }
         }
+        if (changed) saveToDisk()
     }
 
     fun updateNotebookLastOpenedPage(id: String, page: Int) {
-        val currentUid = activeUserId ?: "default"
-        val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
-        val index = userList.indexOfFirst { it.id == id }
-        if (index != -1) {
-            val existing = userList[index]
-            if (existing.lastOpenedPage != page) {
-                userList[index] = existing.copy(lastOpenedPage = page)
-                _notebooks.value = userList.filter { !it.isDeleted }
-                saveToDisk()
+        var changed = false
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "default"
+            val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
+            val index = userList.indexOfFirst { it.id == id }
+            if (index != -1) {
+                val existing = userList[index]
+                if (existing.lastOpenedPage != page) {
+                    userList[index] = existing.copy(lastOpenedPage = page)
+                    _notebooks.value = userList.filter { !it.isDeleted }
+                    changed = true
+                }
             }
         }
+        if (changed) saveToDisk()
     }
 
     fun deleteNotebook(id: String) {
         val now = System.currentTimeMillis()
-        val currentUid = activeUserId ?: "default"
-        val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
+        var changed = false
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "default"
+            val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
 
-        val index = userList.indexOfFirst { it.id == id }
-        if (index != -1) {
-            val existing = userList[index]
-            // Tombstone marking for safe cross-device sync
-            userList[index] = existing.copy(
-                isDeleted = true,
-                updatedAtMillis = now,
-                version = existing.version + 1
-            )
-            _notebooks.value = userList.filter { !it.isDeleted }
-            _stats.update { it.copy(notesCount = _notebooks.value.size) }
-            saveToDisk()
+            val index = userList.indexOfFirst { it.id == id }
+            if (index != -1) {
+                val existing = userList[index]
+                // Tombstone marking for safe cross-device sync
+                userList[index] = existing.copy(
+                    isDeleted = true,
+                    updatedAtMillis = now,
+                    version = existing.version + 1
+                )
+                _notebooks.value = userList.filter { !it.isDeleted }
+                _stats.update { it.copy(notesCount = _notebooks.value.size) }
+                changed = true
+            }
         }
+        if (changed) saveToDisk()
     }
 
     fun toggleStarNotebook(id: String) {
-        val currentUid = activeUserId ?: "default"
-        val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
-        val idx = userList.indexOfFirst { it.id == id }
-        if (idx != -1) {
-            val existing = userList[idx]
-            userList[idx] = existing.copy(isStarred = !existing.isStarred, updatedAtMillis = System.currentTimeMillis())
-            _notebooks.value = userList.filter { !it.isDeleted }
-            saveToDisk()
+        var changed = false
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "default"
+            val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
+            val idx = userList.indexOfFirst { it.id == id }
+            if (idx != -1) {
+                val existing = userList[idx]
+                userList[idx] = existing.copy(isStarred = !existing.isStarred, updatedAtMillis = System.currentTimeMillis())
+                _notebooks.value = userList.filter { !it.isDeleted }
+                changed = true
+            }
         }
+        if (changed) saveToDisk()
     }
 
     fun toggleBookmarkNotebook(id: String) {
-        val currentUid = activeUserId ?: "default"
-        val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
-        val idx = userList.indexOfFirst { it.id == id }
-        if (idx != -1) {
-            val existing = userList[idx]
-            userList[idx] = existing.copy(isBookmarked = !existing.isBookmarked, updatedAtMillis = System.currentTimeMillis())
-            _notebooks.value = userList.filter { !it.isDeleted }
-            saveToDisk()
+        var changed = false
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "default"
+            val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
+            val idx = userList.indexOfFirst { it.id == id }
+            if (idx != -1) {
+                val existing = userList[idx]
+                userList[idx] = existing.copy(isBookmarked = !existing.isBookmarked, updatedAtMillis = System.currentTimeMillis())
+                _notebooks.value = userList.filter { !it.isDeleted }
+                changed = true
+            }
         }
+        if (changed) saveToDisk()
     }
 
     fun renameNotebook(id: String, newTitle: String) {
         if (newTitle.isBlank()) return
-        val currentUid = activeUserId ?: "default"
-        val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
-        val idx = userList.indexOfFirst { it.id == id }
-        if (idx != -1) {
-            val existing = userList[idx]
-            userList[idx] = existing.copy(title = newTitle.trim(), updatedAtMillis = System.currentTimeMillis())
-            _notebooks.value = userList.filter { !it.isDeleted }
-            saveToDisk()
+        var changed = false
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "default"
+            val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
+            val idx = userList.indexOfFirst { it.id == id }
+            if (idx != -1) {
+                val existing = userList[idx]
+                userList[idx] = existing.copy(title = newTitle.trim(), updatedAtMillis = System.currentTimeMillis())
+                _notebooks.value = userList.filter { !it.isDeleted }
+                changed = true
+            }
         }
+        if (changed) saveToDisk()
     }
 
     fun moveNotebookToFolder(id: String, targetFolderId: String) {
-        val currentUid = activeUserId ?: "default"
-        val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
-        val idx = userList.indexOfFirst { it.id == id }
-        if (idx != -1) {
-            val existing = userList[idx]
-            userList[idx] = existing.copy(folderId = targetFolderId, updatedAtMillis = System.currentTimeMillis())
-            _notebooks.value = userList.filter { !it.isDeleted }
+        var changed = false
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "default"
+            val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
+            val idx = userList.indexOfFirst { it.id == id }
+            if (idx != -1) {
+                val existing = userList[idx]
+                userList[idx] = existing.copy(folderId = targetFolderId, updatedAtMillis = System.currentTimeMillis())
+                _notebooks.value = userList.filter { !it.isDeleted }
+                changed = true
+            }
+        }
+        if (changed) {
             saveToDisk()
             try {
                 com.graphite.app.GraphiteApplication.instance.supabaseSyncManager.triggerAutoSync(debounceMs = 300L)
-            } catch (_: Exception) {}
+            } catch (_: Throwable) {}
         }
     }
 
     fun restoreNotebook(id: String) {
-        val currentUid = activeUserId ?: "default"
-        val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
-        val idx = userList.indexOfFirst { it.id == id }
-        if (idx != -1) {
-            val existing = userList[idx]
-            userList[idx] = existing.copy(isDeleted = false, updatedAtMillis = System.currentTimeMillis())
-            _notebooks.value = userList.filter { !it.isDeleted }
-            _stats.update { it.copy(notesCount = _notebooks.value.size) }
-            saveToDisk()
+        var changed = false
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "default"
+            val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
+            val idx = userList.indexOfFirst { it.id == id }
+            if (idx != -1) {
+                val existing = userList[idx]
+                userList[idx] = existing.copy(isDeleted = false, updatedAtMillis = System.currentTimeMillis())
+                _notebooks.value = userList.filter { !it.isDeleted }
+                _stats.update { it.copy(notesCount = _notebooks.value.size) }
+                changed = true
+            }
         }
+        if (changed) saveToDisk()
     }
 
     fun permanentlyDeleteNotebook(id: String) {
-        val currentUid = activeUserId ?: "default"
-        val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
-        val toDelete = userList.find { it.id == id }
-        toDelete?.filePath?.let { path ->
+        var filePathToDelete: String? = null
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "default"
+            val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
+            val toDelete = userList.find { it.id == id }
+            filePathToDelete = toDelete?.filePath
+            userList.removeAll { it.id == id }
+            _notebooks.value = userList.filter { !it.isDeleted }
+            _stats.update { it.copy(notesCount = _notebooks.value.size) }
+        }
+        filePathToDelete?.let { path ->
             try {
                 val f = File(path)
                 if (f.exists()) f.delete()
-            } catch (_: Exception) {}
+            } catch (_: Throwable) {}
         }
-        userList.removeAll { it.id == id }
-        _notebooks.value = userList.filter { !it.isDeleted }
-        _stats.update { it.copy(notesCount = _notebooks.value.size) }
         saveToDisk()
     }
 
     fun emptyTrash() {
-        val currentUid = activeUserId ?: "default"
-        val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
-        userList.removeAll { it.isDeleted }
-        _notebooks.value = userList.filter { !it.isDeleted }
-        _stats.update { it.copy(notesCount = _notebooks.value.size) }
-        saveToDisk()
+        var changed = false
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "default"
+            val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
+            if (userList.removeAll { it.isDeleted }) {
+                _notebooks.value = userList.filter { !it.isDeleted }
+                _stats.update { it.copy(notesCount = _notebooks.value.size) }
+                changed = true
+            }
+        }
+        if (changed) saveToDisk()
     }
 
-    fun getAllNotesIncludingDeleted(): List<NotebookItem> {
+    fun getAllNotesIncludingDeleted(): List<NotebookItem> = synchronized(repoLock) {
         val currentUid = activeUserId ?: "default"
-        return userNotebooksMap[currentUid]?.toList() ?: emptyList()
+        userNotebooksMap[currentUid]?.toList() ?: emptyList()
     }
 
     /**
      * Returns all local notes for the active user (including tombstones) to synchronize to Supabase.
      */
-    fun getAllNotesForActiveUser(): List<NotebookItem> {
-        val currentUid = activeUserId ?: return emptyList()
-        return userNotebooksMap[currentUid]?.toList() ?: emptyList()
+    fun getAllNotesForActiveUser(): List<NotebookItem> = synchronized(repoLock) {
+        val currentUid = activeUserId ?: return@synchronized emptyList()
+        userNotebooksMap[currentUid]?.toList() ?: emptyList()
     }
 
     /**
@@ -723,399 +849,434 @@ object GraphiteRepository {
      * Handles new notes, edits, and tombstone deletions across devices.
      */
     fun reconcileRemoteNotes(remoteNotes: List<NotebookItem>, targetUserId: String? = null) {
-        val currentUid = targetUserId ?: activeUserId ?: return
-        val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
-        val localMap = userList.associateBy { it.id }.toMutableMap()
+        val currentUid: String
+        val filesToDelete = mutableListOf<String>()
+        synchronized(repoLock) {
+            currentUid = targetUserId ?: activeUserId ?: return
+            val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
+            val localMap = userList.associateBy { it.id }.toMutableMap()
 
-        val currentSupabaseId = try {
-            com.graphite.app.GraphiteApplication.instance.supabaseAuthManager.currentUserId
-        } catch (_: Throwable) { null }
-        val deterministicId = try {
-            java.util.UUID.nameUUIDFromBytes(currentUid.toByteArray()).toString()
-        } catch (_: Throwable) { null }
+            val currentSupabaseId = try {
+                com.graphite.app.GraphiteApplication.instance.supabaseAuthManager.currentUserId
+            } catch (_: Throwable) { null }
+            val deterministicId = try {
+                java.util.UUID.nameUUIDFromBytes(currentUid.toByteArray()).toString()
+            } catch (_: Throwable) { null }
 
-        for (remote in remoteNotes) {
-            // Account isolation: Verify note belongs to current user (or is blank/default/supabase UUID)
-            val belongsToUser = remote.userId.isNullOrBlank() ||
-                remote.userId.equals(currentUid, ignoreCase = true) ||
-                remote.userId == "default" ||
-                remote.userId == "guest" ||
-                (currentSupabaseId != null && remote.userId.equals(currentSupabaseId, ignoreCase = true)) ||
-                (deterministicId != null && remote.userId.equals(deterministicId, ignoreCase = true))
+            for (remote in remoteNotes) {
+                // Account isolation: Verify note belongs to current user (or is blank/default/supabase UUID)
+                val belongsToUser = remote.userId.isNullOrBlank() ||
+                    remote.userId.equals(currentUid, ignoreCase = true) ||
+                    remote.userId == "default" ||
+                    remote.userId == "guest" ||
+                    (currentSupabaseId != null && remote.userId.equals(currentSupabaseId, ignoreCase = true)) ||
+                    (deterministicId != null && remote.userId.equals(deterministicId, ignoreCase = true))
 
-            if (!belongsToUser) {
-                continue
-            }
+                if (!belongsToUser) {
+                    continue
+                }
 
-            val local = localMap[remote.id]
-            if (remote.isDeleted) {
-                // If remote note is marked deleted, remove local note and clean up any physical file
-                if (local != null) {
-                    local.filePath?.let { path ->
-                        try {
-                            val f = File(path)
-                            if (f.exists()) f.delete()
-                        } catch (_: Exception) {}
+                val local = localMap[remote.id]
+                if (remote.isDeleted) {
+                    if (local != null) {
+                        local.filePath?.let { filesToDelete.add(it) }
+                        localMap.remove(remote.id)
                     }
-                    localMap.remove(remote.id)
-                }
-            } else if (local == null) {
-                // New note from another device - check if matching file exists in local storage
-                var initialFilePath = remote.filePath
-                if (initialFilePath == null || !File(initialFilePath).exists()) {
-                    try {
-                        val app = com.graphite.app.GraphiteApplication.instance
-                        val notesDir = File(app.filesDir, "imported_notes")
-                        if (notesDir.exists()) {
-                            val allFiles = notesDir.listFiles() ?: emptyArray()
-                            val origClean = remote.originalFileName?.replace("[^a-zA-Z0-9._-]".toRegex(), "_")
-                            val titleClean = remote.title.replace("[^a-zA-Z0-9._-]".toRegex(), "_")
-                            val candidate = allFiles.firstOrNull { f ->
-                                f.length() > 0 && (
-                                    (origClean != null && (f.name.endsWith("_$origClean", ignoreCase = true) || f.name.equals(origClean, ignoreCase = true) || f.name.contains(origClean, ignoreCase = true))) ||
-                                    f.name.endsWith("_$titleClean.pdf", ignoreCase = true) ||
-                                    f.name.contains(titleClean, ignoreCase = true)
-                                )
+                } else if (local == null) {
+                    var initialFilePath = remote.filePath
+                    if (initialFilePath == null || !File(initialFilePath).exists()) {
+                        try {
+                            val app = com.graphite.app.GraphiteApplication.instance
+                            val notesDir = File(app.filesDir, "imported_notes")
+                            if (notesDir.exists()) {
+                                val allFiles = notesDir.listFiles() ?: emptyArray()
+                                val origClean = remote.originalFileName?.replace("[^a-zA-Z0-9._-]".toRegex(), "_")
+                                val titleClean = remote.title.replace("[^a-zA-Z0-9._-]".toRegex(), "_")
+                                val candidate = allFiles.firstOrNull { f ->
+                                    f.length() > 0 && (
+                                        (origClean != null && (f.name.endsWith("_$origClean", ignoreCase = true) || f.name.equals(origClean, ignoreCase = true) || f.name.contains(origClean, ignoreCase = true))) ||
+                                        f.name.endsWith("_$titleClean.pdf", ignoreCase = true) ||
+                                        f.name.contains(titleClean, ignoreCase = true)
+                                    )
+                                }
+                                if (candidate != null) {
+                                    initialFilePath = candidate.absolutePath
+                                }
                             }
-                            if (candidate != null) {
-                                initialFilePath = candidate.absolutePath
-                            }
-                        }
-                    } catch (_: Exception) {}
-                }
-                val normalizedFolderId = if (remote.folderId.isBlank() || remote.folderId.equals("my_notes", ignoreCase = true)) "unfiled" else remote.folderId
-                localMap[remote.id] = remote.copy(userId = currentUid, filePath = initialFilePath, folderId = normalizedFolderId)
-            } else {
-                // Preserve physical document files if local file exists on disk
-                val hasLocalFile = !local.filePath.isNullOrBlank() && File(local.filePath).exists()
-                var resolvedFilePath = if (hasLocalFile) local.filePath else (remote.filePath ?: local.filePath)
-                if (resolvedFilePath == null || !File(resolvedFilePath).exists()) {
-                    try {
-                        val app = com.graphite.app.GraphiteApplication.instance
-                        val notesDir = File(app.filesDir, "imported_notes")
-                        if (notesDir.exists()) {
-                            val allFiles = notesDir.listFiles() ?: emptyArray()
-                            val origClean = (remote.originalFileName ?: local.originalFileName)?.replace("[^a-zA-Z0-9._-]".toRegex(), "_")
-                            val titleClean = remote.title.replace("[^a-zA-Z0-9._-]".toRegex(), "_")
-                            val candidate = allFiles.firstOrNull { f ->
-                                f.length() > 0 && (
-                                    (origClean != null && (f.name.endsWith("_$origClean", ignoreCase = true) || f.name.equals(origClean, ignoreCase = true) || f.name.contains(origClean, ignoreCase = true))) ||
-                                    f.name.endsWith("_$titleClean.pdf", ignoreCase = true) ||
-                                    f.name.contains(titleClean, ignoreCase = true)
-                                )
-                            }
-                            if (candidate != null) {
-                                resolvedFilePath = candidate.absolutePath
-                            }
-                        }
-                    } catch (_: Exception) {}
-                }
-                val resolvedMimeType = if (hasLocalFile) local.mimeType else (remote.mimeType ?: local.mimeType)
-                val resolvedFileName = if (hasLocalFile) local.originalFileName else (remote.originalFileName ?: local.originalFileName)
-                val resolvedPageCount = maxOf(local.pageCount, remote.pageCount)
-
-                // Conflict handling: Last-Write-Wins based on timestamps
-                if (remote.updatedAtMillis > local.updatedAtMillis) {
+                        } catch (_: Throwable) {}
+                    }
                     val normalizedFolderId = if (remote.folderId.isBlank() || remote.folderId.equals("my_notes", ignoreCase = true)) "unfiled" else remote.folderId
-                    localMap[remote.id] = remote.copy(
-                        userId = currentUid,
-                        filePath = resolvedFilePath,
-                        mimeType = resolvedMimeType,
-                        originalFileName = resolvedFileName,
-                        pageCount = resolvedPageCount,
-                        folderId = normalizedFolderId
-                    )
-                } else if (!hasLocalFile && resolvedFilePath != null) {
-                    // Update local file pointer if remote or local storage brought a materialized file
-                    localMap[remote.id] = local.copy(
-                        filePath = resolvedFilePath,
-                        mimeType = remote.mimeType ?: local.mimeType,
-                        originalFileName = remote.originalFileName ?: local.originalFileName,
-                        pageCount = resolvedPageCount
-                    )
+                    localMap[remote.id] = remote.copy(userId = currentUid, filePath = initialFilePath, folderId = normalizedFolderId)
+                } else {
+                    val hasLocalFile = !local.filePath.isNullOrBlank() && File(local.filePath).exists()
+                    var resolvedFilePath = if (hasLocalFile) local.filePath else (remote.filePath ?: local.filePath)
+                    if (resolvedFilePath == null || !File(resolvedFilePath).exists()) {
+                        try {
+                            val app = com.graphite.app.GraphiteApplication.instance
+                            val notesDir = File(app.filesDir, "imported_notes")
+                            if (notesDir.exists()) {
+                                val allFiles = notesDir.listFiles() ?: emptyArray()
+                                val origClean = (remote.originalFileName ?: local.originalFileName)?.replace("[^a-zA-Z0-9._-]".toRegex(), "_")
+                                val titleClean = remote.title.replace("[^a-zA-Z0-9._-]".toRegex(), "_")
+                                val candidate = allFiles.firstOrNull { f ->
+                                    f.length() > 0 && (
+                                        (origClean != null && (f.name.endsWith("_$origClean", ignoreCase = true) || f.name.equals(origClean, ignoreCase = true) || f.name.contains(origClean, ignoreCase = true))) ||
+                                        f.name.endsWith("_$titleClean.pdf", ignoreCase = true) ||
+                                        f.name.contains(titleClean, ignoreCase = true)
+                                    )
+                                }
+                                if (candidate != null) {
+                                    resolvedFilePath = candidate.absolutePath
+                                }
+                            }
+                        } catch (_: Throwable) {}
+                    }
+                    val resolvedMimeType = if (hasLocalFile) local.mimeType else (remote.mimeType ?: local.mimeType)
+                    val resolvedFileName = if (hasLocalFile) local.originalFileName else (remote.originalFileName ?: local.originalFileName)
+                    val resolvedPageCount = maxOf(local.pageCount, remote.pageCount)
+
+                    if (remote.updatedAtMillis > local.updatedAtMillis) {
+                        val normalizedFolderId = if (remote.folderId.isBlank() || remote.folderId.equals("my_notes", ignoreCase = true)) "unfiled" else remote.folderId
+                        localMap[remote.id] = remote.copy(
+                            userId = currentUid,
+                            filePath = resolvedFilePath,
+                            mimeType = resolvedMimeType,
+                            originalFileName = resolvedFileName,
+                            pageCount = resolvedPageCount,
+                            folderId = normalizedFolderId
+                        )
+                    } else if (!hasLocalFile && resolvedFilePath != null) {
+                        localMap[remote.id] = local.copy(
+                            filePath = resolvedFilePath,
+                            mimeType = remote.mimeType ?: local.mimeType,
+                            originalFileName = remote.originalFileName ?: local.originalFileName,
+                            pageCount = resolvedPageCount
+                        )
+                    }
                 }
             }
+
+            userList.clear()
+            userList.addAll(localMap.values.sortedByDescending { it.updatedAtMillis })
+            cleanNotebookDuplicatesAndGhostsLocked(currentUid)
+            _notebooks.value = userList.filter { !it.isDeleted }
+            _stats.update { it.copy(notesCount = _notebooks.value.size) }
         }
 
-        userList.clear()
-        userList.addAll(localMap.values.sortedByDescending { it.updatedAtMillis })
-        cleanNotebookDuplicatesAndGhosts(currentUid)
-        _notebooks.value = userList.filter { !it.isDeleted }
-        _stats.update { it.copy(notesCount = _notebooks.value.size) }
+        for (path in filesToDelete) {
+            try {
+                val f = File(path)
+                if (f.exists()) f.delete()
+            } catch (_: Throwable) {}
+        }
         saveToDisk()
     }
 
     fun addFolder(name: String, parentId: String? = null, colorHex: Long? = 0xFFFFD54FL) {
-        val currentUid = activeUserId ?: "default"
-        val userList = userFoldersMap.getOrPut(currentUid) { mutableListOf() }
-        val resolvedColorHex = colorHex ?: 0xFFFFD54FL
-        val now = System.currentTimeMillis()
-        val newFolder = FolderItem(
-            id = UUID.randomUUID().toString(),
-            name = name.trim(),
-            noteCount = 0,
-            parentId = parentId,
-            colorHex = resolvedColorHex,
-            userId = currentUid,
-            isStarred = false,
-            isUploadedToDrive = false,
-            driveFolderId = null,
-            isDeleted = false,
-            updatedAtMillis = now
-        )
-        userList.add(newFolder)
-        _folders.value = userList.filter { !it.isDeleted }
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "default"
+            val userList = userFoldersMap.getOrPut(currentUid) { mutableListOf() }
+            val resolvedColorHex = colorHex ?: 0xFFFFD54FL
+            val now = System.currentTimeMillis()
+            val newFolder = FolderItem(
+                id = UUID.randomUUID().toString(),
+                name = name.trim(),
+                noteCount = 0,
+                parentId = parentId,
+                colorHex = resolvedColorHex,
+                userId = currentUid,
+                isStarred = false,
+                isUploadedToDrive = false,
+                driveFolderId = null,
+                isDeleted = false,
+                updatedAtMillis = now
+            )
+            userList.add(newFolder)
+            _folders.value = userList.filter { !it.isDeleted }
+        }
         saveToDisk()
         try {
             com.graphite.app.GraphiteApplication.instance.supabaseSyncManager.triggerAutoSync(debounceMs = 500L)
-        } catch (_: Exception) {}
+        } catch (_: Throwable) {}
     }
 
     fun toggleStarFolder(folderId: String) {
-        val currentUid = activeUserId ?: "default"
-        val userList = userFoldersMap.getOrPut(currentUid) { mutableListOf() }
-        val idx = userList.indexOfFirst { it.id == folderId }
-        if (idx != -1) {
-            val f = userList[idx]
-            userList[idx] = f.copy(isStarred = !f.isStarred, updatedAtMillis = System.currentTimeMillis())
-            _folders.value = userList.filter { !it.isDeleted }
+        var changed = false
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "default"
+            val userList = userFoldersMap.getOrPut(currentUid) { mutableListOf() }
+            val idx = userList.indexOfFirst { it.id == folderId }
+            if (idx != -1) {
+                val f = userList[idx]
+                userList[idx] = f.copy(isStarred = !f.isStarred, updatedAtMillis = System.currentTimeMillis())
+                _folders.value = userList.filter { !it.isDeleted }
+                changed = true
+            }
+        }
+        if (changed) {
             saveToDisk()
             try {
                 com.graphite.app.GraphiteApplication.instance.supabaseSyncManager.triggerAutoSync(debounceMs = 500L)
-            } catch (_: Exception) {}
+            } catch (_: Throwable) {}
         }
     }
 
     fun updateFolderDriveStatus(folderId: String, driveFolderId: String?, isUploaded: Boolean) {
-        val currentUid = activeUserId ?: "default"
-        val userList = userFoldersMap.getOrPut(currentUid) { mutableListOf() }
-        val idx = userList.indexOfFirst { it.id == folderId }
-        if (idx != -1) {
-            val f = userList[idx]
-            userList[idx] = f.copy(
-                isUploadedToDrive = isUploaded,
-                driveFolderId = driveFolderId ?: f.driveFolderId,
-                updatedAtMillis = System.currentTimeMillis()
-            )
-            _folders.value = userList.filter { !it.isDeleted }
-            saveToDisk()
+        var changed = false
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "default"
+            val userList = userFoldersMap.getOrPut(currentUid) { mutableListOf() }
+            val idx = userList.indexOfFirst { it.id == folderId }
+            if (idx != -1) {
+                val f = userList[idx]
+                userList[idx] = f.copy(
+                    isUploadedToDrive = isUploaded,
+                    driveFolderId = driveFolderId ?: f.driveFolderId,
+                    updatedAtMillis = System.currentTimeMillis()
+                )
+                _folders.value = userList.filter { !it.isDeleted }
+                changed = true
+            }
         }
+        if (changed) saveToDisk()
     }
 
-    fun getAllFoldersForActiveUser(includeDeleted: Boolean = false): List<FolderItem> {
+    fun getAllFoldersForActiveUser(includeDeleted: Boolean = false): List<FolderItem> = synchronized(repoLock) {
         val currentUid = activeUserId ?: "default"
         val list = userFoldersMap[currentUid]?.toList() ?: emptyList()
-        return if (includeDeleted) list else list.filter { !it.isDeleted }
+        if (includeDeleted) list else list.filter { !it.isDeleted }
     }
 
     fun reconcileRemoteFolders(remoteFolders: List<FolderItem>, targetUserId: String? = null) {
-        val currentUid = targetUserId ?: activeUserId ?: "default"
-        val userList = userFoldersMap.getOrPut(currentUid) { mutableListOf() }
-        val localMap = userList.associateBy { it.id }.toMutableMap()
-        val remappedFolderIds = mutableMapOf<String, String>()
+        synchronized(repoLock) {
+            val currentUid = targetUserId ?: activeUserId ?: "default"
+            val userList = userFoldersMap.getOrPut(currentUid) { mutableListOf() }
+            val localMap = userList.associateBy { it.id }.toMutableMap()
+            val remappedFolderIds = mutableMapOf<String, String>()
 
-        for (remote in remoteFolders) {
-            val localById = localMap[remote.id]
-            val localByName = if (localById == null) {
-                localMap.values.find {
-                    it.name.trim().equals(remote.name.trim(), ignoreCase = true) &&
-                    it.parentId == remote.parentId
-                }
-            } else null
+            for (remote in remoteFolders) {
+                val localById = localMap[remote.id]
+                val localByName = if (localById == null) {
+                    localMap.values.find {
+                        it.name.trim().equals(remote.name.trim(), ignoreCase = true) &&
+                        it.parentId == remote.parentId
+                    }
+                } else null
 
-            val local = localById ?: localByName
+                val local = localById ?: localByName
 
-            if (local == null) {
-                localMap[remote.id] = remote.copy(userId = currentUid)
-            } else {
-                val effectiveId = remote.id
-                if (local.id != remote.id) {
-                    localMap.remove(local.id)
-                    remappedFolderIds[local.id] = remote.id
-                }
-
-                val merged = if (remote.updatedAtMillis >= local.updatedAtMillis) {
-                    remote.copy(
-                        id = effectiveId,
-                        userId = currentUid,
-                        isDeleted = remote.isDeleted,
-                        driveFolderId = remote.driveFolderId ?: local.driveFolderId,
-                        isUploadedToDrive = remote.isUploadedToDrive || local.isUploadedToDrive
-                    )
+                if (local == null) {
+                    localMap[remote.id] = remote.copy(userId = currentUid)
                 } else {
-                    local.copy(
-                        id = effectiveId,
-                        userId = currentUid,
-                        driveFolderId = local.driveFolderId ?: remote.driveFolderId,
-                        isUploadedToDrive = local.isUploadedToDrive || remote.isUploadedToDrive
-                    )
-                }
-                localMap[effectiveId] = merged
-            }
-        }
+                    val effectiveId = remote.id
+                    if (local.id != remote.id) {
+                        localMap.remove(local.id)
+                        remappedFolderIds[local.id] = remote.id
+                    }
 
-        // Remap any local notes if folder ID was unified with remote
-        if (remappedFolderIds.isNotEmpty()) {
-            val userNotes = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
-            var notesModified = false
-            for (i in userNotes.indices) {
-                val n = userNotes[i]
-                val newFid = remappedFolderIds[n.folderId]
-                if (newFid != null) {
-                    userNotes[i] = n.copy(folderId = newFid)
-                    notesModified = true
-                }
-            }
-            if (notesModified) {
-                _notebooks.value = userNotes.filter { !it.isDeleted }
-            }
-        }
-
-        // Move notes in deleted folders to "unfiled"
-        val deletedFolderIds = localMap.values.filter { it.isDeleted }.map { it.id }.toSet()
-        if (deletedFolderIds.isNotEmpty()) {
-            val userNotes = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
-            var notesModified = false
-            for (i in userNotes.indices) {
-                val n = userNotes[i]
-                if (n.folderId in deletedFolderIds) {
-                    userNotes[i] = n.copy(folderId = "unfiled")
-                    notesModified = true
+                    val merged = if (remote.updatedAtMillis >= local.updatedAtMillis) {
+                        remote.copy(
+                            id = effectiveId,
+                            userId = currentUid,
+                            isDeleted = remote.isDeleted,
+                            driveFolderId = remote.driveFolderId ?: local.driveFolderId,
+                            isUploadedToDrive = remote.isUploadedToDrive || local.isUploadedToDrive
+                        )
+                    } else {
+                        local.copy(
+                            id = effectiveId,
+                            userId = currentUid,
+                            driveFolderId = local.driveFolderId ?: remote.driveFolderId,
+                            isUploadedToDrive = local.isUploadedToDrive || remote.isUploadedToDrive
+                        )
+                    }
+                    localMap[effectiveId] = merged
                 }
             }
-            if (notesModified) {
-                _notebooks.value = userNotes.filter { !it.isDeleted }
-            }
-        }
 
-        userList.clear()
-        userList.addAll(localMap.values)
-        _folders.value = userList.filter { !it.isDeleted }
+            if (remappedFolderIds.isNotEmpty()) {
+                val userNotes = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
+                var notesModified = false
+                for (i in userNotes.indices) {
+                    val n = userNotes[i]
+                    val newFid = remappedFolderIds[n.folderId]
+                    if (newFid != null) {
+                        userNotes[i] = n.copy(folderId = newFid)
+                        notesModified = true
+                    }
+                }
+                if (notesModified) {
+                    _notebooks.value = userNotes.filter { !it.isDeleted }
+                }
+            }
+
+            val deletedFolderIds = localMap.values.filter { it.isDeleted }.map { it.id }.toSet()
+            if (deletedFolderIds.isNotEmpty()) {
+                val userNotes = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
+                var notesModified = false
+                for (i in userNotes.indices) {
+                    val n = userNotes[i]
+                    if (n.folderId in deletedFolderIds) {
+                        userNotes[i] = n.copy(folderId = "unfiled")
+                        notesModified = true
+                    }
+                }
+                if (notesModified) {
+                    _notebooks.value = userNotes.filter { !it.isDeleted }
+                }
+            }
+
+            userList.clear()
+            userList.addAll(localMap.values)
+            _folders.value = userList.filter { !it.isDeleted }
+        }
         saveToDisk()
     }
 
     fun replaceNoteInFolder(folderId: String, noteToMoveId: String, existingNoteTitle: String) {
-        val currentUid = activeUserId ?: "default"
-        val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
-        val existingIdx = userList.indexOfFirst { it.folderId == folderId && !it.isDeleted && it.title.trim().equals(existingNoteTitle.trim(), ignoreCase = true) }
-        if (existingIdx != -1) {
-            userList[existingIdx] = userList[existingIdx].copy(isDeleted = true, updatedAtMillis = System.currentTimeMillis())
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "default"
+            val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
+            val existingIdx = userList.indexOfFirst { it.folderId == folderId && !it.isDeleted && it.title.trim().equals(existingNoteTitle.trim(), ignoreCase = true) }
+            if (existingIdx != -1) {
+                userList[existingIdx] = userList[existingIdx].copy(isDeleted = true, updatedAtMillis = System.currentTimeMillis())
+            }
+            val moveIdx = userList.indexOfFirst { it.id == noteToMoveId }
+            if (moveIdx != -1) {
+                userList[moveIdx] = userList[moveIdx].copy(folderId = folderId, updatedAtMillis = System.currentTimeMillis())
+            }
+            _notebooks.value = userList.filter { !it.isDeleted }
         }
-        val moveIdx = userList.indexOfFirst { it.id == noteToMoveId }
-        if (moveIdx != -1) {
-            userList[moveIdx] = userList[moveIdx].copy(folderId = folderId, updatedAtMillis = System.currentTimeMillis())
-        }
-        _notebooks.value = userList.filter { !it.isDeleted }
         saveToDisk()
         try {
             com.graphite.app.GraphiteApplication.instance.supabaseSyncManager.triggerAutoSync(debounceMs = 300L)
-        } catch (_: Exception) {}
+        } catch (_: Throwable) {}
     }
 
     fun moveAndRenameNoteToFolder(folderId: String, noteToMoveId: String, newTitle: String) {
-        val currentUid = activeUserId ?: "default"
-        val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
-        val moveIdx = userList.indexOfFirst { it.id == noteToMoveId }
-        if (moveIdx != -1) {
-            userList[moveIdx] = userList[moveIdx].copy(folderId = folderId, title = newTitle, updatedAtMillis = System.currentTimeMillis())
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "default"
+            val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
+            val moveIdx = userList.indexOfFirst { it.id == noteToMoveId }
+            if (moveIdx != -1) {
+                userList[moveIdx] = userList[moveIdx].copy(folderId = folderId, title = newTitle, updatedAtMillis = System.currentTimeMillis())
+            }
+            _notebooks.value = userList.filter { !it.isDeleted }
         }
-        _notebooks.value = userList.filter { !it.isDeleted }
         saveToDisk()
         try {
             com.graphite.app.GraphiteApplication.instance.supabaseSyncManager.triggerAutoSync(debounceMs = 300L)
-        } catch (_: Exception) {}
+        } catch (_: Throwable) {}
     }
 
     fun updateFolder(folderId: String, newName: String? = null, newColorHex: Long? = null, newParentId: String? = null) {
-        val currentUid = activeUserId ?: "default"
-        val userList = userFoldersMap.getOrPut(currentUid) { mutableListOf() }
-        val idx = userList.indexOfFirst { it.id == folderId }
-        if (idx != -1) {
-            val f = userList[idx]
-            val resolvedParent = if (newParentId == "__ROOT__") null else (newParentId ?: f.parentId)
-            userList[idx] = f.copy(
-                name = newName?.trim() ?: f.name,
-                colorHex = newColorHex ?: f.colorHex,
-                parentId = resolvedParent,
-                updatedAtMillis = System.currentTimeMillis()
-            )
-            _folders.value = userList.filter { !it.isDeleted }
+        var changed = false
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "default"
+            val userList = userFoldersMap.getOrPut(currentUid) { mutableListOf() }
+            val idx = userList.indexOfFirst { it.id == folderId }
+            if (idx != -1) {
+                val f = userList[idx]
+                val resolvedParent = if (newParentId == "__ROOT__") null else (newParentId ?: f.parentId)
+                userList[idx] = f.copy(
+                    name = newName?.trim() ?: f.name,
+                    colorHex = newColorHex ?: f.colorHex,
+                    parentId = resolvedParent,
+                    updatedAtMillis = System.currentTimeMillis()
+                )
+                _folders.value = userList.filter { !it.isDeleted }
+                changed = true
+            }
+        }
+        if (changed) {
             saveToDisk()
             try {
                 com.graphite.app.GraphiteApplication.instance.supabaseSyncManager.triggerAutoSync(debounceMs = 500L)
-            } catch (_: Exception) {}
+            } catch (_: Throwable) {}
         }
     }
 
     fun deleteFolder(folderId: String) {
-        val currentUid = activeUserId ?: "default"
-        val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
-        var modified = false
-        val now = System.currentTimeMillis()
-        for (i in userList.indices) {
-            val note = userList[i]
-            if (note.folderId == folderId) {
-                userList[i] = note.copy(folderId = "unfiled", updatedAtMillis = now)
-                modified = true
-            }
-        }
-        if (modified) {
-            _notebooks.value = userList.filter { !it.isDeleted }
-        }
-        val folderList = userFoldersMap.getOrPut(currentUid) { mutableListOf() }
         var folderModified = false
-        for (i in folderList.indices) {
-            val f = folderList[i]
-            if (f.id == folderId || f.parentId == folderId) {
-                folderList[i] = f.copy(isDeleted = true, updatedAtMillis = now)
-                folderModified = true
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "default"
+            val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
+            var modified = false
+            val now = System.currentTimeMillis()
+            for (i in userList.indices) {
+                val note = userList[i]
+                if (note.folderId == folderId) {
+                    userList[i] = note.copy(folderId = "unfiled", updatedAtMillis = now)
+                    modified = true
+                }
+            }
+            if (modified) {
+                _notebooks.value = userList.filter { !it.isDeleted }
+            }
+            val folderList = userFoldersMap.getOrPut(currentUid) { mutableListOf() }
+            for (i in folderList.indices) {
+                val f = folderList[i]
+                if (f.id == folderId || f.parentId == folderId) {
+                    folderList[i] = f.copy(isDeleted = true, updatedAtMillis = now)
+                    folderModified = true
+                }
+            }
+            if (folderModified) {
+                _folders.value = folderList.filter { !it.isDeleted }
             }
         }
         if (folderModified) {
-            _folders.value = folderList.filter { !it.isDeleted }
             saveToDisk()
             try {
                 com.graphite.app.GraphiteApplication.instance.supabaseSyncManager.triggerAutoSync(debounceMs = 500L)
-            } catch (_: Exception) {}
+            } catch (_: Throwable) {}
         }
     }
 
     fun moveNotebooksToFolder(notebookIds: Set<String>, folderId: String) {
-        val currentUid = activeUserId ?: "default"
-        val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
         var modified = false
-        val now = System.currentTimeMillis()
-        for (i in userList.indices) {
-            val note = userList[i]
-            if (note.id in notebookIds) {
-                userList[i] = note.copy(folderId = folderId, updatedAtMillis = now)
-                modified = true
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "default"
+            val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
+            val now = System.currentTimeMillis()
+            for (i in userList.indices) {
+                val note = userList[i]
+                if (note.id in notebookIds) {
+                    userList[i] = note.copy(folderId = folderId, updatedAtMillis = now)
+                    modified = true
+                }
+            }
+            if (modified) {
+                _notebooks.value = userList.filter { !it.isDeleted }
             }
         }
         if (modified) {
-            _notebooks.value = userList.filter { !it.isDeleted }
             saveToDisk()
             try {
                 com.graphite.app.GraphiteApplication.instance.supabaseSyncManager.triggerAutoSync(debounceMs = 500L)
-            } catch (_: Exception) {}
+            } catch (_: Throwable) {}
         }
     }
 
     fun addVoiceClipToNotebook(notebookId: String, clip: com.graphite.app.core.voice.VoiceClip) {
-        val currentUid = activeUserId ?: "default"
-        val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
-        val idx = userList.indexOfFirst { it.id == notebookId }
-        if (idx != -1) {
-            val note = userList[idx]
-            val updatedClips = note.voiceNotes + clip
-            userList[idx] = note.copy(
-                voiceNotes = updatedClips,
-                hasRecordings = true,
-                updatedAtMillis = System.currentTimeMillis()
-            )
-            _notebooks.value = userList.filter { !it.isDeleted }
-            saveToDisk()
+        var changed = false
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "default"
+            val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
+            val idx = userList.indexOfFirst { it.id == notebookId }
+            if (idx != -1) {
+                val note = userList[idx]
+                val updatedClips = note.voiceNotes + clip
+                userList[idx] = note.copy(
+                    voiceNotes = updatedClips,
+                    hasRecordings = true,
+                    updatedAtMillis = System.currentTimeMillis()
+                )
+                _notebooks.value = userList.filter { !it.isDeleted }
+                changed = true
+            }
         }
+        if (changed) saveToDisk()
     }
 
 
@@ -1133,69 +1294,93 @@ object GraphiteRepository {
     }
 
     fun cleanBookDuplicatesAndGhosts() {
-        _books.update { currentList ->
-            val cleaned = mutableListOf<Book>()
-            for (book in currentList) {
-                // Filter out legacy mock books
-                if (book.id == "book_treasure_island" || book.id == "book_ce_ppt") continue
+        val didModify = synchronized(repoLock) {
+            cleanBookDuplicatesAndGhostsLocked()
+        }
+        if (didModify) {
+            saveToDisk()
+        }
+    }
 
-                // Prune orphaned cloud books whose linked folders were unlinked
-                val isCloudBook = book.isCloudOnly || (book.filePath == null && book.id.startsWith("drive_"))
-                if (isCloudBook) {
-                    val driveManager = try { com.graphite.app.GraphiteApplication.instance.googleDriveManager } catch (_: Throwable) { null }
-                    if (driveManager != null && driveManager.getAuthorizedAccountEmail() != null) {
-                        val linkedFolders = driveManager.linkedCloudFolders.value
-                        val activeTwoWayId = driveManager.activeBookshelfFolder.value?.id ?: driveManager.getBookshelfSyncedFolder()?.id
-                        val isTwoWay = activeTwoWayId != null && (book.driveFolderId == activeTwoWayId || book.rootDriveFolderId == activeTwoWayId)
-                        val isLinked = linkedFolders.any { lf ->
-                            lf.id == book.rootDriveFolderId || lf.id == book.driveFolderId ||
-                                lf.name.equals(book.driveFolderName, ignoreCase = true) ||
-                                lf.name.equals(book.author, ignoreCase = true)
-                        }
-                        if (!isTwoWay && !isLinked) {
-                            book.driveFileId?.let { fid ->
-                                try {
-                                    val app = com.graphite.app.GraphiteApplication.instance
-                                    java.io.File(app.cacheDir, "stream_${fid}.pdf").delete()
-                                    java.io.File(java.io.File(app.filesDir, "covers"), "drive_${fid}.jpg").delete()
-                                } catch (_: Exception) {}
-                            }
-                            continue
-                        }
+    private fun cleanBookDuplicatesAndGhostsLocked(): Boolean {
+        val currentList = _books.value
+        val cleaned = mutableListOf<Book>()
+        for (book in currentList) {
+            // Filter out legacy mock books
+            if (book.id == "book_treasure_island" || book.id == "book_ce_ppt") continue
+
+            // Prune orphaned cloud books whose linked folders were unlinked
+            val isCloudBook = book.isCloudOnly || (book.filePath == null && book.id.startsWith("drive_"))
+            if (isCloudBook) {
+                val driveManager = try { com.graphite.app.GraphiteApplication.instance.googleDriveManager } catch (_: Throwable) { null }
+                if (driveManager != null && driveManager.getAuthorizedAccountEmail() != null) {
+                    val linkedFolders = driveManager.linkedCloudFolders.value
+                    val activeTwoWayId = driveManager.activeBookshelfFolder.value?.id ?: driveManager.getBookshelfSyncedFolder()?.id
+                    val isTwoWay = activeTwoWayId != null && (book.driveFolderId == activeTwoWayId || book.rootDriveFolderId == activeTwoWayId)
+                    val isLinked = linkedFolders.any { lf ->
+                        lf.id == book.rootDriveFolderId || lf.id == book.driveFolderId ||
+                            lf.name.equals(book.driveFolderName, ignoreCase = true) ||
+                            lf.name.equals(book.author, ignoreCase = true)
                     }
-                }
-
-                // Filter out non-PDF files if user requested PDF only (allow Drive-streamed books where filePath is null)
-                val isNonPdf = (book.filePath != null && !book.filePath.endsWith(".pdf", ignoreCase = true)) ||
-                        (book.mimeType.isNotBlank() && book.mimeType != "application/pdf" && !book.mimeType.contains("pdf", ignoreCase = true))
-                if (isNonPdf) continue
-
-                // Filter out raw UUID / random Drive ID books from earlier erroneous sync (never delete normal hyphenated titles)
-                val isRawIdTitle = book.title.matches(Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")) ||
-                        (book.title.length in 28..45 && book.title.matches(Regex("^[a-zA-Z0-9_]{28,}$")) && !book.title.contains(" ") && !book.title.contains("-"))
-                if (isRawIdTitle) continue
-
-                val normalized = normalizeBookTitle(book.title)
-                val existing = cleaned.find { normalizeBookTitle(it.title) == normalized }
-                if (existing == null) {
-                    cleaned.add(book)
-                } else {
-                    if (existing.filePath.isNullOrBlank() && !book.filePath.isNullOrBlank()) {
-                        cleaned.remove(existing)
-                        cleaned.add(book)
+                    if (!isTwoWay && !isLinked) {
+                        book.driveFileId?.let { fid ->
+                            try {
+                                val app = com.graphite.app.GraphiteApplication.instance
+                                java.io.File(app.cacheDir, "stream_${fid}.pdf").delete()
+                                java.io.File(java.io.File(app.filesDir, "covers"), "drive_${fid}.jpg").delete()
+                            } catch (_: Throwable) {}
+                        }
+                        continue
                     }
                 }
             }
-            cleaned
+
+            // Filter out non-PDF files if user requested PDF only (allow Drive-streamed books where filePath is null)
+            val isNonPdf = (book.filePath != null && !book.filePath.endsWith(".pdf", ignoreCase = true)) ||
+                    (book.mimeType.isNotBlank() && book.mimeType != "application/pdf" && !book.mimeType.contains("pdf", ignoreCase = true))
+            if (isNonPdf) continue
+
+            // Filter out raw UUID / random Drive ID books from earlier erroneous sync (never delete normal hyphenated titles)
+            val isRawIdTitle = book.title.matches(Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")) ||
+                    (book.title.length in 28..45 && book.title.matches(Regex("^[a-zA-Z0-9_]{28,}$")) && !book.title.contains(" ") && !book.title.contains("-"))
+            if (isRawIdTitle) continue
+
+            val normalized = normalizeBookTitle(book.title)
+            val existing = cleaned.find { normalizeBookTitle(it.title) == normalized }
+            if (existing == null) {
+                cleaned.add(book)
+            } else {
+                if (existing.filePath.isNullOrBlank() && !book.filePath.isNullOrBlank()) {
+                    cleaned.remove(existing)
+                    cleaned.add(book)
+                }
+            }
         }
-        _stats.update { it.copy(totalBooks = _books.value.size) }
-        saveToDisk()
+
+        val didModify = cleaned.size != currentList.size || cleaned != currentList
+        if (didModify) {
+            activeUserId?.let { uid ->
+                userBooksMap[uid] = cleaned.toMutableList()
+            }
+            _books.value = cleaned
+            _stats.update { it.copy(totalBooks = cleaned.size) }
+        }
+        return didModify
     }
 
     fun cleanNotebookDuplicatesAndGhosts(targetUid: String? = null) {
-        val currentUid = targetUid ?: activeUserId ?: return
+        val didModify = synchronized(repoLock) {
+            cleanNotebookDuplicatesAndGhostsLocked(targetUid)
+        }
+        if (didModify) {
+            saveToDisk()
+        }
+    }
+
+    private fun cleanNotebookDuplicatesAndGhostsLocked(targetUid: String? = null): Boolean {
+        val currentUid = targetUid ?: activeUserId ?: return false
         val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
-        userList.removeAll { it.id == "graphite_folders_registry" || it.title == "__GRAPHITE_FOLDERS__" }
+        val removedGhosts = userList.removeAll { it.id == "graphite_folders_registry" || it.title == "__GRAPHITE_FOLDERS__" }
         val activeNotes = userList.filter { !it.isDeleted }
         val titleGroups = activeNotes.groupBy { it.title.trim().lowercase() }
         val toRemove = mutableSetOf<String>()
@@ -1217,12 +1402,15 @@ object GraphiteRepository {
             }
         }
 
-        if (toRemove.isNotEmpty()) {
-            userList.removeAll { it.id in toRemove }
+        if (toRemove.isNotEmpty() || removedGhosts) {
+            if (toRemove.isNotEmpty()) {
+                userList.removeAll { it.id in toRemove }
+            }
             _notebooks.value = userList.filter { !it.isDeleted }
             _stats.update { it.copy(notesCount = _notebooks.value.size) }
-            saveToDisk()
+            return true
         }
+        return false
     }
 
     private var appContext: Context? = null
@@ -1232,11 +1420,48 @@ object GraphiteRepository {
         loadFromDisk(context)
     }
 
+    private fun readStorageWithBackup(primaryFile: File, parser: (String) -> Unit) {
+        val backupFile = File(primaryFile.parentFile, "${primaryFile.name}.bak")
+        val candidates = listOf(primaryFile, backupFile).filter { it.exists() && it.length() > 0L }
+        for (candidate in candidates) {
+            try {
+                val raw = candidate.readText(Charsets.UTF_8).trim()
+                if (raw.isNotEmpty()) {
+                    parser(raw)
+                    return
+                }
+            } catch (t: Throwable) {
+                android.util.Log.e("GraphiteRepository", "Failed reading ${candidate.name}: ${t.message}", t)
+            }
+        }
+    }
+
+    private fun writeTextAtomic(targetFile: File, content: String) {
+        val parent = targetFile.parentFile ?: return
+        if (!parent.exists()) parent.mkdirs()
+        val tempFile = File(parent, "${targetFile.name}.tmp")
+        val backupFile = File(parent, "${targetFile.name}.bak")
+        tempFile.writeText(content, Charsets.UTF_8)
+        if (targetFile.exists() && targetFile.length() > 0L) {
+            try {
+                targetFile.copyTo(backupFile, overwrite = true)
+            } catch (_: Throwable) {}
+        }
+        if (!tempFile.renameTo(targetFile)) {
+            tempFile.copyTo(targetFile, overwrite = true)
+            tempFile.delete()
+        }
+    }
+
     private fun loadFromDisk(context: Context) {
+        val loadedNotes = mutableMapOf<String, MutableList<NotebookItem>>()
+        val loadedBooks = mutableMapOf<String, MutableList<Book>>()
+        val loadedFolders = mutableMapOf<String, MutableList<FolderItem>>()
+
+        // 1. Notes (isolated try/catch + .bak fallback)
         try {
             val notesFile = File(context.filesDir, "graphite_notes_storage.json")
-            if (notesFile.exists()) {
-                val jsonStr = notesFile.readText(Charsets.UTF_8)
+            readStorageWithBackup(notesFile) { jsonStr ->
                 val rootObj = JSONObject(jsonStr)
                 val keys = rootObj.keys()
                 while (keys.hasNext()) {
@@ -1244,28 +1469,26 @@ object GraphiteRepository {
                     val arr = rootObj.getJSONArray(uid)
                     val list = mutableListOf<NotebookItem>()
                     for (i in 0 until arr.length()) {
-                        val nb = notebookFromJson(arr.getJSONObject(i))
-                        if (!nb.id.startsWith("note_") && !nb.title.startsWith("Ass")) {
-                            list.add(nb)
-                        }
+                        try {
+                            val nb = notebookFromJson(arr.getJSONObject(i))
+                            if (!nb.id.startsWith("note_") && !nb.title.startsWith("Ass")) {
+                                list.add(nb)
+                            }
+                        } catch (_: Throwable) {}
                     }
                     if (list.isNotEmpty()) {
-                        userNotebooksMap[uid] = list
+                        loadedNotes[uid] = list
                     }
                 }
-                if (activeUserId == null) {
-                    _notebooks.value = emptyList()
-                    _stats.update { it.copy(notesCount = 0) }
-                } else {
-                    val currentUid = activeUserId!!
-                    _notebooks.value = (userNotebooksMap[currentUid] ?: emptyList()).filter { !it.isDeleted }
-                    _stats.update { it.copy(notesCount = _notebooks.value.size) }
-                }
             }
+        } catch (t: Throwable) {
+            android.util.Log.e("GraphiteRepository", "Failed to load notes storage", t)
+        }
 
+        // 2. Books (isolated try/catch + .bak fallback)
+        try {
             val booksFile = File(context.filesDir, "graphite_books_storage.json")
-            if (booksFile.exists()) {
-                val jsonStr = booksFile.readText(Charsets.UTF_8).trim()
+            readStorageWithBackup(booksFile) { jsonStr ->
                 if (jsonStr.startsWith("{")) {
                     val rootObj = JSONObject(jsonStr)
                     val keys = rootObj.keys()
@@ -1274,118 +1497,168 @@ object GraphiteRepository {
                         val arr = rootObj.getJSONArray(uid)
                         val list = mutableListOf<Book>()
                         for (i in 0 until arr.length()) {
-                            val b = bookFromJson(arr.getJSONObject(i))
-                            if (b.id != "book_treasure_island" && b.id != "book_ce_ppt") {
-                                list.add(b)
-                            }
+                            try {
+                                val b = bookFromJson(arr.getJSONObject(i))
+                                if (b.id != "book_treasure_island" && b.id != "book_ce_ppt") {
+                                    list.add(b)
+                                }
+                            } catch (_: Throwable) {}
                         }
                         if (list.isNotEmpty()) {
-                            userBooksMap[uid] = list
+                            loadedBooks[uid] = list
                         }
                     }
                 } else if (jsonStr.startsWith("[")) {
                     val arr = JSONArray(jsonStr)
                     val list = mutableListOf<Book>()
                     for (i in 0 until arr.length()) {
-                        val b = bookFromJson(arr.getJSONObject(i))
-                        if (b.id != "book_treasure_island" && b.id != "book_ce_ppt") {
-                            list.add(b)
-                        }
+                        try {
+                            val b = bookFromJson(arr.getJSONObject(i))
+                            if (b.id != "book_treasure_island" && b.id != "book_ce_ppt") {
+                                list.add(b)
+                            }
+                        } catch (_: Throwable) {}
                     }
-                    userBooksMap["guest"] = list
+                    loadedBooks["guest"] = list
                     val currentUid = activeUserId ?: "guest"
                     if (currentUid != "guest") {
-                        userBooksMap[currentUid] = list.toMutableList()
+                        loadedBooks[currentUid] = list.toMutableList()
                     }
                 }
-                if (activeUserId == null) {
-                    _books.value = emptyList()
-                    _stats.update { it.copy(totalBooks = 0) }
-                } else {
-                    val currentUid = activeUserId!!
-                    _books.value = userBooksMap[currentUid] ?: emptyList()
-                    _stats.update { it.copy(totalBooks = _books.value.size) }
-                }
             }
+        } catch (t: Throwable) {
+            android.util.Log.e("GraphiteRepository", "Failed to load books storage", t)
+        }
+
+        // 3. Folders (isolated try/catch + .bak fallback)
+        try {
             val foldersFile = File(context.filesDir, "graphite_folders_storage.json")
-            if (foldersFile.exists()) {
-                try {
-                    val rawText = foldersFile.readText(Charsets.UTF_8).trim()
-                    if (rawText.startsWith("{")) {
-                        val rootObj = JSONObject(rawText)
-                        userFoldersMap.clear()
-                        for (uid in rootObj.keys()) {
-                            val arr = rootObj.getJSONArray(uid)
-                            val list = mutableListOf<FolderItem>()
-                            for (i in 0 until arr.length()) {
+            readStorageWithBackup(foldersFile) { rawText ->
+                if (rawText.startsWith("{")) {
+                    val rootObj = JSONObject(rawText)
+                    for (uid in rootObj.keys()) {
+                        val arr = rootObj.getJSONArray(uid)
+                        val list = mutableListOf<FolderItem>()
+                        for (i in 0 until arr.length()) {
+                            try {
                                 val obj = arr.getJSONObject(i)
                                 val item = folderFromJson(obj)
                                 if (item.id == "my_notes" || item.id == "lectures" || item.id == "projects") continue
                                 list.add(item.copy(userId = item.userId ?: uid))
-                            }
-                            userFoldersMap[uid] = list
+                            } catch (_: Throwable) {}
                         }
-                    } else if (rawText.startsWith("[")) {
-                        val arr = JSONArray(rawText)
-                        val loaded = mutableListOf<FolderItem>()
-                        for (i in 0 until arr.length()) {
+                        loadedFolders[uid] = list
+                    }
+                } else if (rawText.startsWith("[")) {
+                    val arr = JSONArray(rawText)
+                    val loaded = mutableListOf<FolderItem>()
+                    for (i in 0 until arr.length()) {
+                        try {
                             val obj = arr.getJSONObject(i)
                             val item = folderFromJson(obj)
                             if (item.id == "my_notes" || item.id == "lectures" || item.id == "projects") continue
                             loaded.add(item.copy(userId = item.userId ?: "default"))
-                        }
-                        userFoldersMap["default"] = loaded
+                        } catch (_: Throwable) {}
                     }
-                    if (activeUserId != null) {
-                        _folders.value = (userFoldersMap[activeUserId] ?: emptyList()).filter { !it.isDeleted }
-                    } else {
-                        _folders.value = emptyList()
-                    }
-                } catch (_: Exception) {}
+                    loadedFolders["default"] = loaded
+                }
             }
-            cleanBookDuplicatesAndGhosts()
-        } catch (e: Exception) {
-            android.util.Log.e("GraphiteRepository", "Failed to load storage from disk", e)
+        } catch (t: Throwable) {
+            android.util.Log.e("GraphiteRepository", "Failed to load folders storage", t)
+        }
+
+        val shouldPersistCleaned = synchronized(repoLock) {
+            userNotebooksMap.clear()
+            userNotebooksMap.putAll(loadedNotes)
+            userBooksMap.clear()
+            userBooksMap.putAll(loadedBooks)
+            userFoldersMap.clear()
+            userFoldersMap.putAll(loadedFolders)
+
+            val currentUid = activeUserId
+            if (currentUid == null) {
+                _notebooks.value = emptyList()
+                _books.value = emptyList()
+                _folders.value = emptyList()
+                _stats.update { it.copy(notesCount = 0, totalBooks = 0) }
+                false
+            } else {
+                _notebooks.value = (userNotebooksMap[currentUid] ?: emptyList()).filter { !it.isDeleted }
+                _books.value = userBooksMap[currentUid] ?: emptyList()
+                _folders.value = (userFoldersMap[currentUid] ?: emptyList()).filter { !it.isDeleted }
+                _stats.update {
+                    it.copy(
+                        notesCount = _notebooks.value.size,
+                        totalBooks = _books.value.size
+                    )
+                }
+                cleanBookDuplicatesAndGhostsLocked()
+            }
+        }
+        if (shouldPersistCleaned) {
+            saveToDisk()
         }
     }
 
     fun saveToDisk() {
         val context = appContext ?: return
+        val gen = saveGeneration.incrementAndGet()
+        val notesSnap: Map<String, List<NotebookItem>>
+        val booksSnap: Map<String, List<Book>>
+        val foldersSnap: Map<String, List<FolderItem>>
+        synchronized(repoLock) {
+            notesSnap = userNotebooksMap.mapValues { it.value.toList() }
+            booksSnap = userBooksMap.mapValues { it.value.toList() }
+            foldersSnap = userFoldersMap.mapValues { it.value.toList() }
+        }
+
+        storageScope.launch {
+            if (gen < saveGeneration.get()) return@launch
+            persistSnapshotsAtomic(context, notesSnap, booksSnap, foldersSnap)
+        }
+    }
+
+    private fun persistSnapshotsAtomic(
+        context: Context,
+        notesSnap: Map<String, List<NotebookItem>>,
+        booksSnap: Map<String, List<Book>>,
+        foldersSnap: Map<String, List<FolderItem>>
+    ) {
         try {
             val notesFile = File(context.filesDir, "graphite_notes_storage.json")
             val rootObj = JSONObject()
-            for ((uid, list) in userNotebooksMap) {
+            for ((uid, list) in notesSnap) {
                 val arr = JSONArray()
                 for (item in list) {
                     arr.put(notebookToJson(item))
                 }
                 rootObj.put(uid, arr)
             }
-            notesFile.writeText(rootObj.toString(), Charsets.UTF_8)
+            writeTextAtomic(notesFile, rootObj.toString())
 
             val booksFile = File(context.filesDir, "graphite_books_storage.json")
             val booksRootObj = JSONObject()
-            for ((uid, list) in userBooksMap) {
+            for ((uid, list) in booksSnap) {
                 val arr = JSONArray()
                 for (b in list) {
                     arr.put(bookToJson(b))
                 }
                 booksRootObj.put(uid, arr)
             }
-            booksFile.writeText(booksRootObj.toString(), Charsets.UTF_8)
+            writeTextAtomic(booksFile, booksRootObj.toString())
 
             val foldersFile = File(context.filesDir, "graphite_folders_storage.json")
             val foldersRootObj = JSONObject()
-            for ((uid, list) in userFoldersMap) {
+            for ((uid, list) in foldersSnap) {
                 val arr = JSONArray()
                 for (f in list) {
                     arr.put(folderToJson(f))
                 }
                 foldersRootObj.put(uid, arr)
             }
-            foldersFile.writeText(foldersRootObj.toString(), Charsets.UTF_8)
-        } catch (e: Exception) {
-            android.util.Log.e("GraphiteRepository", "Failed to save storage to disk", e)
+            writeTextAtomic(foldersFile, foldersRootObj.toString())
+        } catch (t: Throwable) {
+            android.util.Log.e("GraphiteRepository", "Failed to save storage to disk", t)
         }
     }
 
@@ -1426,9 +1699,14 @@ object GraphiteRepository {
     }
 
     fun exportNotesAsJson(userId: String? = null): String {
-        val uid = userId ?: activeUserId ?: return "{}"
-        val userNotes = userNotebooksMap[uid] ?: emptyList()
-        val userFolders = userFoldersMap[uid] ?: emptyList()
+        val uid: String
+        val userNotes: List<NotebookItem>
+        val userFolders: List<FolderItem>
+        synchronized(repoLock) {
+            uid = userId ?: activeUserId ?: return "{}"
+            userNotes = userNotebooksMap[uid]?.toList() ?: emptyList()
+            userFolders = userFoldersMap[uid]?.toList() ?: emptyList()
+        }
 
         val root = JSONObject().apply {
             put("version", 2)
@@ -1618,20 +1896,24 @@ object GraphiteRepository {
     }
 
     fun deleteVoiceClipFromNotebook(notebookId: String, clipId: String) {
-        val currentUid = activeUserId ?: "default"
-        val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
-        val idx = userList.indexOfFirst { it.id == notebookId }
-        if (idx != -1) {
-            val note = userList[idx]
-            val updatedClips = note.voiceNotes.filter { it.id != clipId }
-            userList[idx] = note.copy(
-                voiceNotes = updatedClips,
-                hasRecordings = updatedClips.isNotEmpty(),
-                updatedAtMillis = System.currentTimeMillis()
-            )
-            _notebooks.value = userList.filter { !it.isDeleted }
-            saveToDisk()
+        var changed = false
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "default"
+            val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
+            val idx = userList.indexOfFirst { it.id == notebookId }
+            if (idx != -1) {
+                val note = userList[idx]
+                val updatedClips = note.voiceNotes.filter { it.id != clipId }
+                userList[idx] = note.copy(
+                    voiceNotes = updatedClips,
+                    hasRecordings = updatedClips.isNotEmpty(),
+                    updatedAtMillis = System.currentTimeMillis()
+                )
+                _notebooks.value = userList.filter { !it.isDeleted }
+                changed = true
+            }
         }
+        if (changed) saveToDisk()
     }
 
     fun bookToJson(book: Book): JSONObject {

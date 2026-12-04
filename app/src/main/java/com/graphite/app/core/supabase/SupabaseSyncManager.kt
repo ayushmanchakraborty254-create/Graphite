@@ -47,7 +47,8 @@ class SupabaseSyncManager(
             }
             try {
                 syncNotes()
-            } catch (_: Exception) {
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
                 // Background auto-sync is silent and non-blocking
             }
         }
@@ -205,10 +206,11 @@ class SupabaseSyncManager(
             val activeNotesCount = graphiteRepository.getAllNotesForActiveUser().count { !it.isDeleted }
             _syncStatus.value = SupabaseSyncStatus.Success(activeNotesCount)
             Result.success(activeNotesCount)
-        } catch (e: Exception) {
-            val msg = e.message ?: "Failed to sync notes with Supabase"
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            val msg = t.message ?: "Failed to sync notes with Supabase"
             _syncStatus.value = SupabaseSyncStatus.Error(msg)
-            Result.failure(e)
+            Result.failure(if (t is Exception) t else RuntimeException(msg, t))
         }
     }
 
