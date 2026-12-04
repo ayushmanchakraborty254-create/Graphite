@@ -555,40 +555,39 @@ private fun PdfDocumentViewer(
                     return@withContext
                 }
 
-                val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-                val renderer = PdfRenderer(pfd)
-                val count = renderer.pageCount
-                withContext(Dispatchers.Main) {
-                    onTotalPagesLoaded(count)
-                }
+                ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                    PdfRenderer(pfd).use { renderer ->
+                        val count = renderer.pageCount
+                        withContext(Dispatchers.Main) {
+                            onTotalPagesLoaded(count)
+                        }
 
-                if (currentPageIndex in 0 until count) {
-                    val page = renderer.openPage(currentPageIndex)
-                    // Render page at Full HD / 2K vector resolution with RENDER_MODE_FOR_PRINT
-                    val targetScale = (2000f / page.width.toFloat()).coerceIn(2.2f, 3.2f)
-                    val width = (page.width * targetScale).toInt()
-                    val height = (page.height * targetScale).toInt()
-                    val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-                    val canvas = Canvas(bmp)
-                    canvas.drawColor(android.graphics.Color.WHITE)
-                    val matrix = Matrix().apply {
-                        postScale(targetScale, targetScale)
-                    }
-                    page.render(bmp, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
-                    page.close()
+                        if (currentPageIndex in 0 until count) {
+                            val bmp = renderer.openPage(currentPageIndex).use { page ->
+                                val targetScale = (2000f / page.width.toFloat()).coerceIn(2.2f, 3.2f)
+                                val width = (page.width * targetScale).toInt().coerceAtLeast(1)
+                                val height = (page.height * targetScale).toInt().coerceAtLeast(1)
+                                val outBmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                                val canvas = Canvas(outBmp)
+                                canvas.drawColor(android.graphics.Color.WHITE)
+                                val matrix = Matrix().apply {
+                                    postScale(targetScale, targetScale)
+                                }
+                                page.render(outBmp, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+                                outBmp
+                            }
 
-                    withContext(Dispatchers.Main) {
-                        bitmap?.recycle()
-                        bitmap = bmp
-                        isLoading = false
-                    }
-                } else {
-                    withContext(Dispatchers.Main) {
-                        isLoading = false
+                            withContext(Dispatchers.Main) {
+                                bitmap = bmp
+                                isLoading = false
+                            }
+                        } else {
+                            withContext(Dispatchers.Main) {
+                                isLoading = false
+                            }
+                        }
                     }
                 }
-                renderer.close()
-                pfd.close()
             } catch (e: Throwable) {
                 withContext(Dispatchers.Main) {
                     renderError = "Failed to render PDF page: ${e.message}"
@@ -600,7 +599,6 @@ private fun PdfDocumentViewer(
 
     DisposableEffect(filePath) {
         onDispose {
-            bitmap?.recycle()
             bitmap = null
         }
     }
@@ -732,7 +730,7 @@ private fun PdfDocumentViewer(
                 }
             }
         } else {
-            bitmap?.let { bmp ->
+            bitmap?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 }?.let { bmp ->
                 Box(
                     modifier = Modifier.fillMaxSize(),
                     contentAlignment = Alignment.Center

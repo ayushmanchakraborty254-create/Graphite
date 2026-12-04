@@ -654,57 +654,59 @@ fun CanvasEditorScreen(
                     try {
                         val ext = file.extension.lowercase()
                         if (ext == "pdf") {
-                            val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-                            val renderer = PdfRenderer(pfd)
-                            val count = renderer.pageCount
-                            withContext(Dispatchers.Main) {
-                                pdfPageCount = count
-                                totalPages = maxOf(totalPages, count)
+                            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                                PdfRenderer(pfd).use { renderer ->
+                                    val count = renderer.pageCount
+                                    withContext(Dispatchers.Main) {
+                                        pdfPageCount = count
+                                        totalPages = maxOf(totalPages, count)
+                                    }
+
+                                    // Render first few pages immediately in Full HD / 2K print resolution
+                                    for (p in 0 until minOf(count, 5)) {
+                                        if (!isActive) break
+                                        val (bmp, ar) = renderer.openPage(p).use { page ->
+                                            val targetScale = (1800f / page.width.toFloat()).coerceIn(2.2f, 3.2f)
+                                            val w = (page.width * targetScale).toInt().coerceAtLeast(1)
+                                            val h = (page.height * targetScale).toInt().coerceAtLeast(1)
+                                            val outBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                                            val canvas = android.graphics.Canvas(outBmp)
+                                            canvas.drawColor(android.graphics.Color.WHITE)
+                                            val matrix = android.graphics.Matrix().apply {
+                                                setScale(w.toFloat() / page.width.toFloat(), h.toFloat() / page.height.toFloat())
+                                            }
+                                            page.render(outBmp, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+                                            outBmp to (h.toFloat() / w.toFloat())
+                                        }
+
+                                        withContext(Dispatchers.Main) {
+                                            pdfBitmaps[p] = bmp
+                                            pdfAspectRatio = ar
+                                        }
+                                    }
+
+                                    // Pre-render small thumbnails for all pages in Page Drawer
+                                    for (p in 0 until count) {
+                                        if (!isActive) break
+                                        val thumbBmp = renderer.openPage(p).use { page ->
+                                            val thumbW = 160
+                                            val thumbH = ((thumbW.toFloat() / page.width) * page.height).toInt().coerceIn(180, 240)
+                                            val outThumb = Bitmap.createBitmap(thumbW, thumbH, Bitmap.Config.ARGB_8888)
+                                            val canvas = android.graphics.Canvas(outThumb)
+                                            canvas.drawColor(android.graphics.Color.WHITE)
+                                            val thumbMatrix = android.graphics.Matrix().apply {
+                                                setScale(thumbW.toFloat() / page.width.toFloat(), thumbH.toFloat() / page.height.toFloat())
+                                            }
+                                            page.render(outThumb, null, thumbMatrix, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                            outThumb
+                                        }
+
+                                        withContext(Dispatchers.Main) {
+                                            pageThumbnails[p] = thumbBmp
+                                        }
+                                    }
+                                }
                             }
-
-                            // Render first few pages immediately in Full HD / 2K print resolution
-                            for (p in 0 until minOf(count, 5)) {
-                                val page = renderer.openPage(p)
-                                val targetScale = (1800f / page.width.toFloat()).coerceIn(2.2f, 3.2f)
-                                val w = (page.width * targetScale).toInt()
-                                val h = (page.height * targetScale).toInt()
-                                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                                val canvas = android.graphics.Canvas(bmp)
-                                canvas.drawColor(android.graphics.Color.WHITE)
-                                val matrix = android.graphics.Matrix().apply {
-                                    setScale(w.toFloat() / page.width.toFloat(), h.toFloat() / page.height.toFloat())
-                                }
-                                page.render(bmp, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
-                                val ar = h.toFloat() / w.toFloat()
-                                page.close()
-
-                                withContext(Dispatchers.Main) {
-                                    pdfBitmaps[p] = bmp
-                                    pdfAspectRatio = ar
-                                }
-                            }
-
-                            // Pre-render small thumbnails for all pages in Page Drawer
-                            for (p in 0 until count) {
-                                val page = renderer.openPage(p)
-                                val thumbW = 160
-                                val thumbH = ((thumbW.toFloat() / page.width) * page.height).toInt().coerceIn(180, 240)
-                                val thumbBmp = Bitmap.createBitmap(thumbW, thumbH, Bitmap.Config.ARGB_8888)
-                                val canvas = android.graphics.Canvas(thumbBmp)
-                                canvas.drawColor(android.graphics.Color.WHITE)
-                                val thumbMatrix = android.graphics.Matrix().apply {
-                                    setScale(thumbW.toFloat() / page.width.toFloat(), thumbH.toFloat() / page.height.toFloat())
-                                }
-                                page.render(thumbBmp, null, thumbMatrix, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                                page.close()
-
-                                withContext(Dispatchers.Main) {
-                                    pageThumbnails[p] = thumbBmp
-                                }
-                            }
-
-                            renderer.close()
-                            pfd.close()
                         } else if (ext in listOf("png", "jpg", "jpeg", "webp", "gif", "bmp") || (notebook?.mimeType?.startsWith("image/") == true)) {
                             val boundsOptions = android.graphics.BitmapFactory.Options().apply {
                                 inJustDecodeBounds = true
@@ -764,41 +766,41 @@ fun CanvasEditorScreen(
             if (file.exists() && pdfPageCount > 0) {
                 withContext(Dispatchers.IO) {
                     try {
-                        val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-                        val renderer = PdfRenderer(pfd)
-                        val count = renderer.pageCount
+                        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                            PdfRenderer(pfd).use { renderer ->
+                                val count = renderer.pageCount
 
-                        // Prioritized page order: current page first, then adjacent pages
-                        val pagesToPrefetch = listOf(
-                            currentPageIndex,
-                            currentPageIndex + 1,
-                            currentPageIndex + 2,
-                            currentPageIndex - 1,
-                            currentPageIndex + 3
-                        ).filter { it in 0 until count && !pdfBitmaps.containsKey(it) }
+                                // Prioritized page order: current page first, then adjacent pages
+                                val pagesToPrefetch = listOf(
+                                    currentPageIndex,
+                                    currentPageIndex + 1,
+                                    currentPageIndex + 2,
+                                    currentPageIndex - 1,
+                                    currentPageIndex + 3
+                                ).filter { it in 0 until count && !pdfBitmaps.containsKey(it) }
 
-                        for (p in pagesToPrefetch) {
-                            if (!isActive) break
-                            val page = renderer.openPage(p)
-                            val targetScale = (1800f / page.width.toFloat()).coerceIn(2.2f, 3.2f)
-                            val w = (page.width * targetScale).toInt().coerceAtLeast(1)
-                            val h = (page.height * targetScale).toInt().coerceAtLeast(1)
-                            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                            val canvas = android.graphics.Canvas(bmp)
-                            canvas.drawColor(android.graphics.Color.WHITE)
-                            val matrix = android.graphics.Matrix().apply {
-                                setScale(w.toFloat() / page.width.toFloat(), h.toFloat() / page.height.toFloat())
-                            }
-                            page.render(bmp, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
-                            page.close()
+                                for (p in pagesToPrefetch) {
+                                    if (!isActive) break
+                                    val bmp = renderer.openPage(p).use { page ->
+                                        val targetScale = (1800f / page.width.toFloat()).coerceIn(2.2f, 3.2f)
+                                        val w = (page.width * targetScale).toInt().coerceAtLeast(1)
+                                        val h = (page.height * targetScale).toInt().coerceAtLeast(1)
+                                        val outBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                                        val canvas = android.graphics.Canvas(outBmp)
+                                        canvas.drawColor(android.graphics.Color.WHITE)
+                                        val matrix = android.graphics.Matrix().apply {
+                                            setScale(w.toFloat() / page.width.toFloat(), h.toFloat() / page.height.toFloat())
+                                        }
+                                        page.render(outBmp, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+                                        outBmp
+                                    }
 
-                            withContext(Dispatchers.Main) {
-                                pdfBitmaps[p] = bmp
+                                    withContext(Dispatchers.Main) {
+                                        pdfBitmaps[p] = bmp
+                                    }
+                                }
                             }
                         }
-
-                        renderer.close()
-                        pfd.close()
                     } catch (_: Throwable) {}
                 }
             }
@@ -813,27 +815,29 @@ fun CanvasEditorScreen(
             if (file.exists() && file.extension.equals("pdf", ignoreCase = true)) {
                 withContext(Dispatchers.IO) {
                     try {
-                        val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-                        val renderer = PdfRenderer(pfd)
-                        val count = renderer.pageCount
-                        for (p in 0 until count) {
-                            val page = renderer.openPage(p)
-                            val thumbW = 160
-                            val thumbH = ((thumbW.toFloat() / page.width) * page.height).toInt().coerceIn(180, 240)
-                            val thumbBmp = Bitmap.createBitmap(thumbW, thumbH, Bitmap.Config.ARGB_8888)
-                            val canvas = android.graphics.Canvas(thumbBmp)
-                            canvas.drawColor(android.graphics.Color.WHITE)
-                            val thumbMatrix = android.graphics.Matrix().apply {
-                                setScale(thumbW.toFloat() / page.width.toFloat(), thumbH.toFloat() / page.height.toFloat())
-                            }
-                            page.render(thumbBmp, null, thumbMatrix, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                            page.close()
-                            withContext(Dispatchers.Main) {
-                                pageThumbnails[p] = thumbBmp
+                        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                            PdfRenderer(pfd).use { renderer ->
+                                val count = renderer.pageCount
+                                for (p in 0 until count) {
+                                    if (!isActive) break
+                                    val thumbBmp = renderer.openPage(p).use { page ->
+                                        val thumbW = 160
+                                        val thumbH = ((thumbW.toFloat() / page.width) * page.height).toInt().coerceIn(180, 240)
+                                        val outThumb = Bitmap.createBitmap(thumbW, thumbH, Bitmap.Config.ARGB_8888)
+                                        val canvas = android.graphics.Canvas(outThumb)
+                                        canvas.drawColor(android.graphics.Color.WHITE)
+                                        val thumbMatrix = android.graphics.Matrix().apply {
+                                            setScale(thumbW.toFloat() / page.width.toFloat(), thumbH.toFloat() / page.height.toFloat())
+                                        }
+                                        page.render(outThumb, null, thumbMatrix, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                        outThumb
+                                    }
+                                    withContext(Dispatchers.Main) {
+                                        pageThumbnails[p] = thumbBmp
+                                    }
+                                }
                             }
                         }
-                        renderer.close()
-                        pfd.close()
                     } catch (_: Throwable) {}
                 }
             }

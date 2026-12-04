@@ -50,8 +50,26 @@ fun CanvasImageCropDialog(
     val originalBitmap = remember(image.filePath) {
         try {
             val file = File(image.filePath)
-            if (file.exists()) BitmapFactory.decodeFile(file.absolutePath) else null
-        } catch (_: Exception) {
+            if (file.exists() && file.canRead()) {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(file.absolutePath, bounds)
+                val origW = bounds.outWidth
+                val origH = bounds.outHeight
+                if (origW <= 0 || origH <= 0) return@remember null
+                var sampleSize = 1
+                val maxDim = 2048
+                while ((origW / sampleSize) > maxDim || (origH / sampleSize) > maxDim) {
+                    sampleSize *= 2
+                }
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = sampleSize
+                    inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
+                }
+                BitmapFactory.decodeFile(file.absolutePath, opts)?.takeIf {
+                    !it.isRecycled && it.width > 0 && it.height > 0
+                }
+            } else null
+        } catch (_: Throwable) {
             null
         }
     }
