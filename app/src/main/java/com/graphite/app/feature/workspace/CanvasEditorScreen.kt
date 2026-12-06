@@ -74,6 +74,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -97,6 +98,9 @@ import com.graphite.app.feature.diagnostic.PalmRejectionFilter
 import com.graphite.app.feature.diagnostic.StylusEventParser
 import com.graphite.app.feature.diagnostic.StylusToolType
 import com.graphite.app.feature.workspace.geometry.BezierSplineInterpolator
+import com.graphite.app.feature.workspace.geometry.FreehandShapeRecognizer
+import com.graphite.app.feature.workspace.geometry.SnappedShapeSession
+import com.graphite.app.feature.workspace.gesture.PalmPinchGuard
 import com.graphite.app.feature.workspace.model.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -282,10 +286,15 @@ fun CanvasEditorScreen(
     // Add Menu state (Image 2)
     var selectedAddTab by remember { mutableIntStateOf(0) } // 0=Document, 1=Image, 2=Attachment
 
-    // Drawing state
+    val view = LocalView.current
+
+    // Drawing state & Hold-to-Snap Shape state
     var activePageForStroke by remember { mutableIntStateOf(0) }
     var activePoints by remember { mutableStateOf<List<InkPoint>>(emptyList()) }
     var activeEraserCenter by remember { mutableStateOf<Offset?>(null) }
+    var holdAnchorCanonical by remember { mutableStateOf<Offset?>(null) }
+    var holdSnapJob by remember { mutableStateOf<Job?>(null) }
+    var snappedHoldShape by remember { mutableStateOf<SnappedShapeSession?>(null) }
 
     // Transient stroke buffer to eliminate any frame flicker/blink during UP gesture before ViewModel emits updated strokes
     var pendingTransientStrokes by remember { mutableStateOf<List<InkStroke>>(emptyList()) }
@@ -298,11 +307,67 @@ fun CanvasEditorScreen(
         }
     }
 
-    // Tool sizes & persistent eraser state (remembered across all notes and PDFs)
-    var brushStrokeWidth by remember { mutableFloatStateOf(uiState.selectedStrokeWidth) }
-    var highlighterStrokeWidth by remember { mutableFloatStateOf(16f) }
-
+    // Tool sizes & colors (persisted across all documents and sessions)
+    val toolPrefs = remember { context.getSharedPreferences("graphite_tool_prefs", Context.MODE_PRIVATE) }
     val eraserPrefs = remember { context.getSharedPreferences("graphite_eraser_prefs", Context.MODE_PRIVATE) }
+
+    val initialPenStrokeWidth = remember {
+        toolPrefs.getFloat("pen_stroke_width", uiState.selectedStrokeWidth).coerceIn(0.5f, 25f)
+    }
+    val initialHighlighterStrokeWidth = remember {
+        toolPrefs.getFloat("highlighter_stroke_width", 16f).coerceIn(6f, 60f)
+    }
+    val initialShapeStrokeWidth = remember {
+        toolPrefs.getFloat("shape_stroke_width", 4f).coerceIn(1f, 30f)
+    }
+    val initialPenColor = remember {
+        Color(toolPrefs.getInt("pen_color_argb", WorkspaceColors.Red.toArgb()))
+    }
+    val initialHighlighterColor = remember {
+        Color(toolPrefs.getInt("highlighter_color_argb", initialPenColor.toArgb()))
+    }
+    val initialCustomQuickColor = remember {
+        val raw = toolPrefs.getInt("custom_quick_color_argb", 0)
+        if (raw != 0) Color(raw) else null
+    }
+
+    var brushStrokeWidth by remember { mutableFloatStateOf(initialPenStrokeWidth) }
+    var highlighterStrokeWidth by remember { mutableFloatStateOf(initialHighlighterStrokeWidth) }
+    var shapeStrokeWidth by remember { mutableFloatStateOf(initialShapeStrokeWidth) }
+    var penColor by remember { mutableStateOf(initialPenColor) }
+    var highlighterColor by remember { mutableStateOf(initialHighlighterColor) }
+    var customQuickColor by remember { mutableStateOf(initialCustomQuickColor) }
+
+    val applyToolColor: (Color, Boolean) -> Unit = { newColor, isFromCustomPalette ->
+        workspaceViewModel.selectColor(newColor)
+        if (selectedStudioTool == StudioTool.HIGHLIGHTER) {
+            highlighterColor = newColor
+            toolPrefs.edit().putInt("highlighter_color_argb", newColor.toArgb()).apply()
+        } else {
+            penColor = newColor
+            toolPrefs.edit().putInt("pen_color_argb", newColor.toArgb()).apply()
+        }
+        val presetColors = setOf(Color(0xFFD50000), Color(0xFF2979FF), Color(0xFF00C853))
+        if (isFromCustomPalette || newColor !in presetColors) {
+            customQuickColor = newColor
+            toolPrefs.edit().putInt("custom_quick_color_argb", newColor.toArgb()).apply()
+        }
+    }
+
+    LaunchedEffect(notebookId) {
+        workspaceViewModel.selectStrokeWidth(brushStrokeWidth)
+        val restoredColor = if (selectedStudioTool == StudioTool.HIGHLIGHTER) highlighterColor else penColor
+        workspaceViewModel.selectColor(restoredColor)
+    }
+
+    LaunchedEffect(brushStrokeWidth, highlighterStrokeWidth, shapeStrokeWidth) {
+        toolPrefs.edit()
+            .putFloat("pen_stroke_width", brushStrokeWidth)
+            .putFloat("highlighter_stroke_width", highlighterStrokeWidth)
+            .putFloat("shape_stroke_width", shapeStrokeWidth)
+            .apply()
+    }
+
     val savedEraserModeName = remember { eraserPrefs.getString("eraser_mode", WorkspaceViewModel.EraserModeType.WHOLE_STROKE.name) }
     val initialEraserMode = remember {
         try {
@@ -360,10 +425,9 @@ fun CanvasEditorScreen(
     var localImages by remember { mutableStateOf<List<CanvasImageElement>>(emptyList()) }
     var selectedImageId by remember { mutableStateOf<String?>(null) }
 
-    // Shapes Tool state
+    // Shapes Tool state (shapeStrokeWidth persisted above in graphite_tool_prefs)
     var showShapeDialog by remember { mutableStateOf(false) }
     var selectedShapeType by remember { mutableStateOf(CanvasShapeType.RECTANGLE) }
-    var shapeStrokeWidth by remember { mutableFloatStateOf(4f) }
     var shapeStartOffset by remember { mutableStateOf<Offset?>(null) }
     var shapeCurrentOffset by remember { mutableStateOf<Offset?>(null) }
     var isFreehandShapeMode by remember { mutableStateOf(false) }
@@ -547,6 +611,7 @@ fun CanvasEditorScreen(
 
     val palmFilter = remember { PalmRejectionFilter(uiState.inputPolicy) }
     palmFilter.policy = uiState.inputPolicy
+    val palmPinchGuard = remember { PalmPinchGuard() }
 
     // Helper to import images directly onto active notebook page (not full-screen, proportional size, with editing options)
     fun importImageToCurrentPage(uri: Uri?, bitmap: Bitmap?) {
@@ -881,6 +946,18 @@ fun CanvasEditorScreen(
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .pointerInput(Unit) {
+                    // Track both pressed and hovering stylus signals continuously so palm placement
+                    // before/around stylus contact is blocked from accidentally zooming the page.
+                    awaitPointerEventScope {
+                        while (true) {
+                            val hoverEvent = awaitPointerEvent(PointerEventPass.Initial)
+                            if (hoverEvent.changes.any { it.type == PointerType.Stylus || it.type == PointerType.Eraser }) {
+                                palmPinchGuard.onStylusSignal(System.currentTimeMillis())
+                            }
+                        }
+                    }
+                }
                 .pointerInput(interactionMode, isReadOnlyMode, selectedStudioTool, selectedImageId) {
                     var activeFlingJob: Job? = null
                     var activeHorizontalFlingJob: Job? = null
@@ -893,10 +970,13 @@ fun CanvasEditorScreen(
                         var totalDragDistance = 0f
                         var isDragging1Finger = false
                         var isPinching = false
+                        palmPinchGuard.resetPinch()
 
                         do {
                             val event = awaitPointerEvent(PointerEventPass.Initial)
                             val pressed = event.changes.filter { it.pressed }
+                            val touchPressed = pressed.filter { it.type == PointerType.Touch }
+                            val now = System.currentTimeMillis()
 
                             if (pressed.isNotEmpty()) {
                                 activeFlingJob?.cancel()
@@ -905,46 +985,54 @@ fun CanvasEditorScreen(
                                 activeHorizontalFlingJob = null
                             }
 
-                            // If a hardware stylus or eraser is on screen, NEVER intercept or scroll!
+                            // If a hardware stylus, eraser, or unknown/palm pointer is active, guard against accidental zoom
                             val hasStylus = pressed.any {
                                 it.type == PointerType.Stylus || it.type == PointerType.Eraser
+                            }
+                            val hasUnknownOrPalm = pressed.any { it.type == PointerType.Unknown }
+                            if (hasStylus) {
+                                palmPinchGuard.onStylusSignal(now)
                             }
 
                             val isTextTool = selectedStudioTool == StudioTool.TEXT
                             val isImageActive = selectedImageId != null
-                            if (hasStylus || isTextTool || isImageActive) {
-                                // Stylus is active, text tool active, or image is selected: yield to child tools
+                            if (hasStylus || hasUnknownOrPalm || isTextTool || isImageActive) {
+                                // Stylus/palm/text/image active: yield or ignore, never zoom
                                 lastCenter = null
                                 lastDist = null
                                 scrollVelocityY = 0f
                                 scrollVelocityX = 0f
                                 isDragging1Finger = false
                                 isPinching = false
+                                palmPinchGuard.resetPinch()
                                 totalDragDistance = 0f
-                            } else if (pressed.size >= 2) {
-                                // 2 OR MORE FINGERS: fluid pinch-to-zoom + 2D pan/scroll across ALL modes!
+                            } else if (touchPressed.size >= 2) {
+                                // Exactly 2 real Touch fingers & outside stylus lockout + passed pinch slop: pinch-to-zoom + 2-finger pan
                                 isDragging1Finger = false
                                 totalDragDistance = 0f
-                                val p0 = pressed[0].position
-                                val p1 = pressed[1].position
+                                val p0 = touchPressed[0].position
+                                val p1 = touchPressed[1].position
                                 val curCenter = (p0 + p1) / 2f
                                 val curDist = (p0 - p1).getDistance()
-                                val now = System.currentTimeMillis()
 
-                                if (lastCenter != null && lastDist != null && lastDist > 15f && curDist > 15f) {
-                                    val factor = (curDist / lastDist).coerceIn(0.75f, 1.35f)
-                                    val distDelta = kotlin.math.abs(curDist - lastDist)
+                                val pinchDecision = palmPinchGuard.evaluatePinchStep(
+                                    touchCount = touchPressed.size,
+                                    hasStylusOrUnknown = hasStylus || hasUnknownOrPalm,
+                                    previousSpan = lastDist,
+                                    currentSpan = curDist,
+                                    nowMs = now,
+                                    penModeActive = interactionMode == EditorInteractionMode.PEN_MODE
+                                )
+                                isPinching = pinchDecision.isPinching
+
+                                if (lastCenter != null && lastDist != null && pinchDecision.shouldZoom) {
+                                    val oldZoom = zoomScale
+                                    val newZoom = (oldZoom * pinchDecision.factor).coerceIn(0.25f, 4.0f)
+                                    zoomScale = newZoom
+                                    if (newZoom <= 1.01f) panX = 0f
+
                                     val dy = curCenter.y - lastCenter.y
                                     val dx = curCenter.x - lastCenter.x
-
-                                    if (distDelta > 1.5f || isPinching) {
-                                        // Active pinch-to-zoom: fluid continuous scaling
-                                        isPinching = true
-                                        val oldZoom = zoomScale
-                                        val newZoom = (oldZoom * factor).coerceIn(0.25f, 4.0f)
-                                        zoomScale = newZoom
-                                        if (newZoom <= 1.01f) panX = 0f
-                                    }
 
                                     // Simultaneous 2-finger vertical scroll
                                     if (kotlin.math.abs(dy) > 0.3f) {
@@ -973,18 +1061,24 @@ fun CanvasEditorScreen(
                                 lastDist = curDist
                                 lastTime = now
 
-                                // Consume touch events so child canvases don't receive two-finger pinch/scroll events
-                                pressed.forEach { it.consume() }
-                            } else if (pressed.size == 1 && (interactionMode == EditorInteractionMode.PEN_MODE || isReadOnlyMode) && !isPinching) {
+                                // Consume real touch events when engaged (or in PEN_MODE where touch never draws)
+                                if (isPinching || interactionMode == EditorInteractionMode.PEN_MODE) {
+                                    touchPressed.forEach { it.consume() }
+                                }
+                            } else if (touchPressed.size == 1 && (interactionMode == EditorInteractionMode.PEN_MODE || isReadOnlyMode) && !isPinching) {
                                 // 1 FINGER IN PEN_MODE or READ-ONLY: smoothly scrolls vertically and pans sideways when zoomed in
-                                val curPos = pressed[0].position
-                                val now = System.currentTimeMillis()
+                                val curPos = touchPressed[0].position
+                                val dragSlop = if (interactionMode == EditorInteractionMode.PEN_MODE) {
+                                    palmPinchGuard.effectiveSingleFingerDragSlop(now)
+                                } else 1.5f
+                                val allowPalmFreeScroll = !(interactionMode == EditorInteractionMode.PEN_MODE &&
+                                    palmPinchGuard.isWithinStylusLockout(now))
 
-                                if (lastCenter != null) {
+                                if (lastCenter != null && allowPalmFreeScroll) {
                                     val dy = curPos.y - lastCenter.y
                                     val dx = curPos.x - lastCenter.x
                                     totalDragDistance += kotlin.math.abs(dy) + kotlin.math.abs(dx)
-                                    if (totalDragDistance > 1.5f) {
+                                    if (totalDragDistance > dragSlop) {
                                         isDragging1Finger = true
                                     }
                                     if (isDragging1Finger) {
@@ -1012,10 +1106,11 @@ fun CanvasEditorScreen(
                                 lastCenter = curPos
                                 lastTime = now
                                 lastDist = null
+                                palmPinchGuard.resetPinch()
 
                                 // Consume the 1-finger touch only once drag movement has engaged
                                 if (isDragging1Finger) {
-                                    pressed[0].consume()
+                                    touchPressed[0].consume()
                                 }
                             } else {
                                 // Fingers lifted: natural physics-based fling momentum in both Y and X directions
@@ -1341,6 +1436,10 @@ fun CanvasEditorScreen(
                                         if (interactionMode == EditorInteractionMode.PEN_MODE) {
                                             if (!hasHardwareStylus) {
                                                 // Any non-stylus touch (finger, hand, palm)
+                                                holdSnapJob?.cancel()
+                                                holdSnapJob = null
+                                                snappedHoldShape = null
+                                                holdAnchorCanonical = null
                                                 activePoints = emptyList()
                                                 lassoPoints = emptyList()
                                                 activeEraserCenter = null
@@ -1349,6 +1448,10 @@ fun CanvasEditorScreen(
                                         } else {
                                             // 2. IN HAND_MODE: multi-finger touch (>= 2) aborts drawing and delegates to 2-finger scroll/pinch
                                             if (pointerCount >= 2 && !hasHardwareStylus) {
+                                                holdSnapJob?.cancel()
+                                                holdSnapJob = null
+                                                snappedHoldShape = null
+                                                holdAnchorCanonical = null
                                                 activePoints = emptyList()
                                                 lassoPoints = emptyList()
                                                 activeEraserCenter = null
@@ -1405,12 +1508,19 @@ fun CanvasEditorScreen(
                                                         lassoPoints = listOf(Offset(canonX, canonY))
                                                     }
                                                 } else if (isEffectiveEraser) {
+                                                    holdSnapJob?.cancel()
+                                                    holdSnapJob = null
+                                                    snappedHoldShape = null
                                                     activeEraserCenter = Offset(baseX, baseY)
                                                     val effRadius = (eraserRadius * density.density) / safeZoom
                                                     val canonRadius = effRadius * toCanonical
                                                     workspaceViewModel.eraseAt(canonX, canonY, canonRadius, pageIndex = pageIdx, mode = eraserMode)
                                                 } else {
                                                     activeEraserCenter = null
+                                                    holdSnapJob?.cancel()
+                                                    holdSnapJob = null
+                                                    snappedHoldShape = null
+                                                    holdAnchorCanonical = Offset(canonX, canonY)
                                                     activePoints = listOf(
                                                         InkPoint(canonX, canonY, packet.normalizedPressure, packet.timestamp)
                                                     )
@@ -1437,6 +1547,7 @@ fun CanvasEditorScreen(
                                                         lassoPoints = lassoPoints + Offset(canonX, canonY)
                                                     }
                                                 } else if (isEffectiveEraser) {
+                                                    activePageForStroke = pageIdx
                                                     activeEraserCenter = Offset(baseX, baseY)
                                                     val effRadius = (eraserRadius * density.density) / safeZoom
                                                     val canonRadius = effRadius * toCanonical
@@ -1454,21 +1565,51 @@ fun CanvasEditorScreen(
                                                     workspaceViewModel.eraseAt(canonX, canonY, canonRadius, pageIndex = pageIdx, mode = eraserMode)
                                                 } else {
                                                     activeEraserCenter = null
-                                                    val batch = ArrayList<InkPoint>(motionEvent.historySize + 1)
-                                                    for (h in 0 until motionEvent.historySize) {
-                                                        batch.add(
-                                                            InkPoint(
-                                                                (motionEvent.getHistoricalX(0, h) / safeZoom) * toCanonical,
-                                                                (motionEvent.getHistoricalY(0, h) / safeZoom) * toCanonical,
-                                                                motionEvent.getHistoricalPressure(0, h).coerceIn(0.05f, 1f),
-                                                                motionEvent.getHistoricalEventTime(h)
+                                                    val currentSnapped = snappedHoldShape
+                                                    if (currentSnapped != null && activePageForStroke == pageIdx) {
+                                                        // Already snapped: drag smoothly to adjust angle, length, or size/rotation!
+                                                        snappedHoldShape = currentSnapped.adjustWithPointer(Offset(canonX, canonY))
+                                                    } else {
+                                                        val batch = ArrayList<InkPoint>(motionEvent.historySize + 1)
+                                                        for (h in 0 until motionEvent.historySize) {
+                                                            batch.add(
+                                                                InkPoint(
+                                                                    (motionEvent.getHistoricalX(0, h) / safeZoom) * toCanonical,
+                                                                    (motionEvent.getHistoricalY(0, h) / safeZoom) * toCanonical,
+                                                                    motionEvent.getHistoricalPressure(0, h).coerceIn(0.05f, 1f),
+                                                                    motionEvent.getHistoricalEventTime(h)
+                                                                )
                                                             )
+                                                        }
+                                                        batch.add(
+                                                            InkPoint(canonX, canonY, packet.normalizedPressure, packet.timestamp)
                                                         )
+                                                        activePoints = activePoints + batch
+
+                                                        // Draw & Hold-to-Snap Shape detection (for BOTH Pen/Pencil & Highlighter!)
+                                                        val supportsHoldSnap = selectedStudioTool == StudioTool.PEN ||
+                                                            selectedStudioTool == StudioTool.HIGHLIGHTER
+                                                        if (supportsHoldSnap) {
+                                                            val anchor = holdAnchorCanonical
+                                                            val movedDist = if (anchor == null) Float.MAX_VALUE else hypot(canonX - anchor.x, canonY - anchor.y)
+                                                            if (movedDist > 7f || holdSnapJob == null) {
+                                                                holdAnchorCanonical = Offset(canonX, canonY)
+                                                                holdSnapJob?.cancel()
+                                                                holdSnapJob = scope.launch {
+                                                                    delay(420L)
+                                                                    if (activePageForStroke == pageIdx && snappedHoldShape == null && activePoints.size >= 4) {
+                                                                        val recognized = FreehandShapeRecognizer.recognize(activePoints)
+                                                                        if (recognized != null) {
+                                                                            snappedHoldShape = recognized
+                                                                            try {
+                                                                                view.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                                                                            } catch (_: Throwable) {}
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
                                                     }
-                                                    batch.add(
-                                                        InkPoint(canonX, canonY, packet.normalizedPressure, packet.timestamp)
-                                                    )
-                                                    activePoints = activePoints + batch
                                                 }
                                             }
                                             MotionActionType.UP, MotionActionType.CANCEL -> {
@@ -1548,8 +1689,40 @@ fun CanvasEditorScreen(
                                                         lassoPoints = emptyList()
                                                     }
                                                 } else if (isEffectiveEraser) {
+                                                    holdSnapJob?.cancel()
+                                                    holdSnapJob = null
+                                                    snappedHoldShape = null
+                                                    holdAnchorCanonical = null
                                                     activeEraserCenter = null
+                                                } else if (snappedHoldShape != null && activePageForStroke == pageIdx) {
+                                                    holdSnapJob?.cancel()
+                                                    holdSnapJob = null
+                                                    holdAnchorCanonical = null
+                                                    val snapped = snappedHoldShape!!
+                                                    val strokeColor = if (selectedStudioTool == StudioTool.HIGHLIGHTER) {
+                                                        uiState.selectedColor.copy(alpha = 0.35f)
+                                                    } else uiState.selectedColor
+
+                                                    val strokeWidth = if (selectedStudioTool == StudioTool.HIGHLIGHTER) {
+                                                        highlighterStrokeWidth
+                                                    } else brushStrokeWidth
+
+                                                    val nowTs = System.currentTimeMillis()
+                                                    val newStroke = InkStroke(
+                                                        points = snapped.vertices.map { pt -> InkPoint(pt.x, pt.y, 1.0f, nowTs) },
+                                                        baseWidth = strokeWidth,
+                                                        color = strokeColor,
+                                                        toolType = InkToolType.SHAPE,
+                                                        pageIndex = pageIdx
+                                                    )
+                                                    pendingTransientStrokes = pendingTransientStrokes + newStroke
+                                                    workspaceViewModel.addStroke(newStroke)
+                                                    snappedHoldShape = null
+                                                    activePoints = emptyList()
                                                 } else if (activePoints.isNotEmpty()) {
+                                                    holdSnapJob?.cancel()
+                                                    holdSnapJob = null
+                                                    holdAnchorCanonical = null
                                                     val strokeColor = if (selectedStudioTool == StudioTool.HIGHLIGHTER) {
                                                         uiState.selectedColor.copy(alpha = 0.35f)
                                                     } else uiState.selectedColor
@@ -1569,6 +1742,11 @@ fun CanvasEditorScreen(
                                                     pendingTransientStrokes = pendingTransientStrokes + newStroke
                                                     workspaceViewModel.addStroke(newStroke)
                                                     activePoints = emptyList()
+                                                } else {
+                                                    holdSnapJob?.cancel()
+                                                    holdSnapJob = null
+                                                    snappedHoldShape = null
+                                                    holdAnchorCanonical = null
                                                 }
                                             }
                                             else -> {}
@@ -1665,8 +1843,36 @@ fun CanvasEditorScreen(
                                     }
                                 }
 
-                                // Live in-progress stroke
-                                if (activePoints.isNotEmpty() && activePageForStroke == pageIdx) {
+                                // Live in-progress stroke (or Hold-to-Snap interactive shape!)
+                                val liveSnapped = snappedHoldShape
+                                if (liveSnapped != null && activePageForStroke == pageIdx && liveSnapped.vertices.size >= 2) {
+                                    val snapPath = androidx.compose.ui.graphics.Path().apply {
+                                        moveTo(liveSnapped.vertices[0].x * pageScale, liveSnapped.vertices[0].y * pageScale)
+                                        for (i in 1 until liveSnapped.vertices.size) {
+                                            lineTo(liveSnapped.vertices[i].x * pageScale, liveSnapped.vertices[i].y * pageScale)
+                                        }
+                                    }
+                                    val baseW = (if (selectedStudioTool == StudioTool.HIGHLIGHTER) highlighterStrokeWidth else brushStrokeWidth) * canonicalScale
+                                    val strokeClr = if (selectedStudioTool == StudioTool.HIGHLIGHTER) {
+                                        uiState.selectedColor.copy(alpha = 0.35f)
+                                    } else uiState.selectedColor
+                                    drawPath(
+                                        path = snapPath,
+                                        color = strokeClr,
+                                        style = Stroke(
+                                            width = baseW * d * pageScale,
+                                            cap = StrokeCap.Round,
+                                            join = StrokeJoin.Round
+                                        )
+                                    )
+                                    // Crisp cyan pivot/endpoint markers while adjusting angle & scale
+                                    val pStart = liveSnapped.vertices.first()
+                                    drawCircle(
+                                        color = Color(0xFF00BCD4),
+                                        radius = 4.dp.toPx() / safeZoom,
+                                        center = Offset(pStart.x * pageScale, pStart.y * pageScale)
+                                    )
+                                } else if (activePoints.isNotEmpty() && activePageForStroke == pageIdx) {
                                     val activePts = activePoints.map { pt ->
                                         pt.copy(x = pt.x * pageScale, y = pt.y * pageScale)
                                     }
@@ -1827,20 +2033,22 @@ fun CanvasEditorScreen(
                                     }
                                 }
 
-                                // Eraser reticle
+                                // Eraser reticle (strictly scoped to the active page being erased)
                                 activeEraserCenter?.let { center ->
-                                    val rPx = (eraserRadius * density.density) / safeZoom
-                                    drawCircle(
-                                        color = Color(0xFFFF5252).copy(alpha = 0.35f),
-                                        radius = rPx,
-                                        center = center
-                                    )
-                                    drawCircle(
-                                        color = Color(0xFFFF5252),
-                                        radius = rPx,
-                                        center = center,
-                                        style = Stroke(width = 2.dp.toPx() / safeZoom)
-                                    )
+                                    if (activePageForStroke == pageIdx) {
+                                        val rPx = (eraserRadius * density.density) / safeZoom
+                                        drawCircle(
+                                            color = Color(0xFFFF5252).copy(alpha = 0.35f),
+                                            radius = rPx,
+                                            center = center
+                                        )
+                                        drawCircle(
+                                            color = Color(0xFFFF5252),
+                                            radius = rPx,
+                                            center = center,
+                                            style = Stroke(width = 2.dp.toPx() / safeZoom)
+                                        )
+                                    }
                                 }
                             }
 
@@ -2177,7 +2385,7 @@ fun CanvasEditorScreen(
                 ) {
                     val activeToolIcon: ImageVector = when (selectedStudioTool) {
                         StudioTool.PEN -> Icons.Default.Create
-                        StudioTool.HIGHLIGHTER -> Icons.Default.Brush
+                        StudioTool.HIGHLIGHTER -> GraphiteHighlighterIcon
                         StudioTool.ERASER -> Icons.Default.AutoFixHigh
                         StudioTool.LASSO -> Icons.Default.HighlightAlt
                         StudioTool.SHAPE -> Icons.Default.Category
@@ -2245,14 +2453,17 @@ fun CanvasEditorScreen(
                                             onClick = {
                                                 selectedStudioTool = StudioTool.PEN
                                                 workspaceViewModel.selectTool(InkToolType.PEN)
+                                                workspaceViewModel.selectColor(penColor)
+                                                workspaceViewModel.selectStrokeWidth(brushStrokeWidth)
                                             }
                                         )
                                         FloatingToolButton(
-                                            icon = Icons.Default.Brush,
+                                            icon = GraphiteHighlighterIcon,
                                             isSelected = selectedStudioTool == StudioTool.HIGHLIGHTER,
                                             onClick = {
                                                 selectedStudioTool = StudioTool.HIGHLIGHTER
                                                 workspaceViewModel.selectTool(InkToolType.PEN)
+                                                workspaceViewModel.selectColor(highlighterColor)
                                             }
                                         )
                                         FloatingToolButton(
@@ -2331,6 +2542,23 @@ fun CanvasEditorScreen(
                                         }
                                     }
                                 }
+                            }
+                        }
+
+                        snappedHoldShape?.let { snapped ->
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Surface(
+                                shape = RoundedCornerShape(20.dp),
+                                color = Color(0xFF0A0A0D).copy(alpha = 0.85f),
+                                border = BorderStroke(1.dp, Color(0xFF00BCD4).copy(alpha = 0.65f))
+                            ) {
+                                Text(
+                                    text = "${snapped.label} • Drag to adjust",
+                                    color = Color(0xFF00BCD4),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                                )
                             }
                         }
 
@@ -3002,7 +3230,7 @@ fun CanvasEditorScreen(
             ) {
                 val mobileActiveIcon: ImageVector = when (selectedStudioTool) {
                     StudioTool.PEN -> Icons.Default.Create
-                    StudioTool.HIGHLIGHTER -> Icons.Default.Brush
+                    StudioTool.HIGHLIGHTER -> GraphiteHighlighterIcon
                     StudioTool.ERASER -> Icons.Default.AutoFixHigh
                     StudioTool.LASSO -> Icons.Default.HighlightAlt
                     StudioTool.SHAPE -> Icons.Default.Category
@@ -3070,14 +3298,17 @@ fun CanvasEditorScreen(
                                     onClick = {
                                         selectedStudioTool = StudioTool.PEN
                                         workspaceViewModel.selectTool(InkToolType.PEN)
+                                        workspaceViewModel.selectColor(penColor)
+                                        workspaceViewModel.selectStrokeWidth(brushStrokeWidth)
                                     }
                                 )
                                 FloatingToolButton(
-                                    icon = Icons.Default.Brush,
+                                    icon = GraphiteHighlighterIcon,
                                     isSelected = selectedStudioTool == StudioTool.HIGHLIGHTER,
                                     onClick = {
                                         selectedStudioTool = StudioTool.HIGHLIGHTER
                                         workspaceViewModel.selectTool(InkToolType.PEN)
+                                        workspaceViewModel.selectColor(highlighterColor)
                                     }
                                 )
                                 FloatingToolButton(
@@ -3486,7 +3717,7 @@ fun CanvasEditorScreen(
                         color = Color(0xFFD50000),
                         isSelected = uiState.selectedColor == Color(0xFFD50000),
                         onClick = {
-                            workspaceViewModel.selectColor(Color(0xFFD50000))
+                            applyToolColor(Color(0xFFD50000), false)
                             if (isInSplitScreen) isSplitPaletteExpanded = true
                         }
                     )
@@ -3495,7 +3726,7 @@ fun CanvasEditorScreen(
                         color = Color(0xFF2979FF),
                         isSelected = uiState.selectedColor == Color(0xFF2979FF),
                         onClick = {
-                            workspaceViewModel.selectColor(Color(0xFF2979FF))
+                            applyToolColor(Color(0xFF2979FF), false)
                             if (isInSplitScreen) isSplitPaletteExpanded = true
                         }
                     )
@@ -3504,10 +3735,26 @@ fun CanvasEditorScreen(
                         color = Color(0xFF00C853),
                         isSelected = uiState.selectedColor == Color(0xFF00C853),
                         onClick = {
-                            workspaceViewModel.selectColor(Color(0xFF00C853))
+                            applyToolColor(Color(0xFF00C853), false)
                             if (isInSplitScreen) isSplitPaletteExpanded = true
                         }
                     )
+                    // Persisted Custom Color Swatch (shown whenever a custom shade was picked)
+                    val savedCustom = customQuickColor
+                    if (savedCustom != null &&
+                        savedCustom != Color(0xFFD50000) &&
+                        savedCustom != Color(0xFF2979FF) &&
+                        savedCustom != Color(0xFF00C853)
+                    ) {
+                        PaletteColorDot(
+                            color = savedCustom,
+                            isSelected = uiState.selectedColor == savedCustom,
+                            onClick = {
+                                applyToolColor(savedCustom, true)
+                                if (isInSplitScreen) isSplitPaletteExpanded = true
+                            }
+                        )
+                    }
                     // Plus (+) Custom Color Palette dialog trigger
                     Box(
                         modifier = Modifier
@@ -3543,11 +3790,20 @@ fun CanvasEditorScreen(
                             },
                         contentAlignment = Alignment.Center
                     ) {
+                        val activeDotPreviewSize = when (selectedStudioTool) {
+                            StudioTool.ERASER -> (eraserRadius * 0.25f).coerceIn(5f, 15f)
+                            StudioTool.HIGHLIGHTER -> (highlighterStrokeWidth * 0.35f).coerceIn(5f, 15f)
+                            StudioTool.SHAPE -> (shapeStrokeWidth * 0.7f).coerceIn(4f, 14f)
+                            else -> (brushStrokeWidth * 0.7f).coerceIn(4f, 14f)
+                        }
                         Box(
                             modifier = Modifier
-                                .size((uiState.selectedStrokeWidth * 0.7f).coerceIn(4f, 14f).dp)
+                                .size(activeDotPreviewSize.dp)
                                 .clip(CircleShape)
-                                .background(Color(0xFF00BCD4))
+                                .background(
+                                    if (selectedStudioTool == StudioTool.ERASER) Color(0xFFFF8A80)
+                                    else uiState.selectedColor
+                                )
                         )
                     }
                 }
@@ -3877,7 +4133,7 @@ fun CanvasEditorScreen(
                                         .background(shade)
                                         .border(1.dp, if (uiState.selectedColor == shade) Color(0xFF00BCD4) else Color(0xFF444444), CircleShape)
                                         .clickable {
-                                            workspaceViewModel.selectColor(shade)
+                                            applyToolColor(shade, true)
                                             showColorPaletteDialog = false
                                         }
                                 )
@@ -3927,7 +4183,7 @@ fun CanvasEditorScreen(
                 confirmButton = {
                     Button(
                         onClick = {
-                            workspaceViewModel.selectColor(curColor)
+                            applyToolColor(curColor, true)
                             showColorPaletteDialog = false
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00BCD4))
@@ -4638,7 +4894,7 @@ fun CanvasEditorScreen(
                 selectedColor = uiState.selectedColor,
                 onSelectShape = { selectedShapeType = it },
                 onSelectStrokeWidth = { shapeStrokeWidth = it },
-                onSelectColor = { workspaceViewModel.selectColor(it) },
+                onSelectColor = { applyToolColor(it, true) },
                 onInsertShapeToPage = { shape, width, color ->
                     val pageBaseW = with(density) { basePageWidth.toPx() } * canonicalScale
                     val pageBaseH = with(density) { basePageHeight.toPx() } * canonicalScale
