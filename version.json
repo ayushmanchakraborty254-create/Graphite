@@ -1,8 +1,8 @@
 {
-  "versionCode": 128,
+  "versionCode": 130,
   "versionName": "1.0.0",
-  "commitSha": "5dba11b",
-  "commitMessage": "Add Fountain Pen S-Pen tool, rebuild continuous PDF reader, fix Supabase sync, duplicate prompt, and app-wide bugs",
-  "buildDate": "2026-12-19 04:15 UTC",
+  "commitSha": "f73ad79",
+  "commitMessage": "Implement incremental Supabase delta sync, Bookshelf sync, WorkManager background sync, and graphite.sh web experience",
+  "buildDate": "2026-12-19 10:00 UTC",
   "downloadUrl": "https://github.com/ayushmanchakraborty254-create/Graphite/releases/download/latest/Graphite-v1.0.0.apk"
 }
