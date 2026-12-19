@@ -10,21 +10,24 @@ const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
   '.svg': 'image/svg+xml',
-  '.sh': 'text/plain; charset=utf-8',
+  '.pdf': 'application/pdf',
   '.apk': 'application/vnd.android.package-archive'
 };
 
 const REWRITES = {
   '/': '/index.html',
+  '/app': '/app.html',
+  '/app/': '/app.html',
   '/privacy': '/privacy.html',
   '/terms': '/terms.html',
-  '/download': '/downloads/Graphite-v1.0.0.apk',
-  '/sh': '/graphite.sh'
+  '/download': '/downloads/Graphite-v1.0.0.apk'
 };
 
 const server = http.createServer((req, res) => {

@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Graphite Web Studio — Noteshelf, Ink &amp; PDF Bookshelf</title>
+  <link rel="icon" type="image/png" href="assets/logo-small.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="app.css" />
+  <!-- PDF.js CDN for multi-page continuous PDF rendering & Bookshelf reader -->
+  <script type="module">
+    import * as pdfjsLib from 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.4.168/pdf.min.mjs';
+    pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.4.168/pdf.worker.min.mjs';
+    window.pdfjsLib = pdfjsLib;
+  </script>
+</head>
+<body>
+  <div id="appShell" class="app-shell">
+    <!-- Top Desktop Workspace Header -->
+    <header class="app-topbar">
+      <div class="topbar-left">
+        <a class="brand-chip" href="/" title="Back to graphite.sh landing page">
+          <span class="brand-dot-logo">G</span>
+          <span>Graphite</span>
+          <small>Web</small>
+        </a>
+        <button id="toggleSidebarBtn" class="tb-btn" type="button" title="Collapse/Expand Sections Sidebar">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+        </button>
+        <div class="nav-pills" role="tablist">
+          <button class="nav-pill" data-section="recent" type="button">Recent</button>
+          <button class="nav-pill" data-section="bookshelf" type="button">Bookshelf</button>
+          <button class="nav-pill active" data-section="noteshelf" type="button">Noteshelf</button>
+          <button class="nav-pill" data-section="me" type="button">Me</button>
+        </div>
+      </div>
+
+      <div class="topbar-center">
+        <input id="globalSearchInput" class="global-search" type="search" placeholder="Search notebooks, folders, books..." />
+      </div>
+
+      <div class="topbar-right">
+        <span id="syncStatusPill" class="sync-pill">Local Mode</span>
+        <button id="syncNowBtn" class="tb-btn primary-subtle" type="button" title="Delta Sync with Supabase Cloud">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+          <span>Sync</span>
+        </button>
+        <button id="themeBtn" class="tb-btn" type="button" title="Toggle Dark/Light Theme">Theme</button>
+      </div>
+    </header>
+
+    <!-- Main 3-Pane OneNote-Style Grid -->
+    <div id="workspaceGrid" class="workspace-grid">
+      <!-- Pane 1: Sections & Recursive Folders Tree -->
+      <aside id="treePane" class="tree-pane">
+        <div class="pane-head">
+          <span>Workspace</span>
+          <button id="newFolderBtn" class="mini-action" type="button">+ Folder</button>
+        </div>
+
+        <div class="tree-group" id="quickFilterTree">
+          <button class="tree-row active" data-filter="all" type="button"><span>All Notes</span><span class="badge" id="countAll">0</span></button>
+          <button class="tree-row" data-filter="starred" type="button"><span>Starred</span><span class="badge" id="countStarred">0</span></button>
+          <button class="tree-row" data-filter="unfiled" type="button"><span>Unfiled</span><span class="badge" id="countUnfiled">0</span></button>
+          <button class="tree-row" data-filter="recordings" type="button"><span>Recordings</span><span class="badge" id="countRecordings">0</span></button>
+          <button class="tree-row" data-filter="trash" type="button"><span>Trash</span><span class="badge" id="countTrash">0</span></button>
+        </div>
+
+        <div class="pane-subhead">
+          <span>Folders</span>
+          <span id="dropRootZone" class="drop-root-chip" title="Drag any note here to move to root">Root</span>
+        </div>
+
+        <div id="folderTreeContainer" class="folder-tree"></div>
+      </aside>
+
+      <!-- Pane 2: Notebooks / Books Grid & List + Actions -->
+      <section id="listPane" class="list-pane">
+        <div class="list-toolbar">
+          <div class="list-title-row">
+            <h2 id="listHeading">All Notes</h2>
+            <div class="list-controls">
+              <button id="sortBtn" class="mini-action" type="button">Sort: Date</button>
+              <button id="viewModeBtn" class="mini-action" type="button">Grid</button>
+              <button id="bulkModeBtn" class="mini-action" type="button">Select</button>
+            </div>
+          </div>
+
+          <div class="create-bar" id="notesCreateBar">
+            <button id="newNotebookBtn" class="create-btn accent" type="button">+ Notebook</button>
+            <button id="newKeepBtn" class="create-btn" type="button">+ Keep Note</button>
+            <button id="newVoiceBtn" class="create-btn" type="button">+ Voice</button>
+            <label class="create-btn file-btn">
+              Import PDF / Image
+              <input id="importFileInput" type="file" accept=".pdf,image/*,.graphite,.json" multiple hidden />
+            </label>
+          </div>
+
+          <div class="create-bar hidden" id="booksCreateBar">
+            <label class="create-btn accent file-btn">
+              + Upload PDF to Bookshelf
+              <input id="importBookInput" type="file" accept=".pdf" multiple hidden />
+            </label>
+            <button id="filterBookFavBtn" class="create-btn" type="button">Favorites Only</button>
+          </div>
+
+          <div id="bulkActionBar" class="bulk-bar hidden">
+            <span id="bulkCountLabel">0 selected</span>
+            <button id="bulkMoveBtn" class="mini-action" type="button">Move Folder</button>
+            <button id="bulkDeleteBtn" class="mini-action danger" type="button">Trash / Delete</button>
+          </div>
+        </div>
+
+        <div id="itemsContainer" class="items-grid"></div>
+      </section>
+
+      <!-- Pane 3: Main Editor / PDF Reader / Account View -->
+      <main id="editorPane" class="editor-pane">
+        <div id="emptyStage" class="empty-stage">
+          <div class="empty-card">
+            <h3>Select or create a notebook to begin</h3>
+            <p>Draw with the S-Pen Fountain Nib, drop PDFs for continuous annotation, manage Keep checklists, or sync everything across Android and Web via Supabase.</p>
+            <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:16px">
+              <button id="emptyNewNbBtn" class="btn-solid" type="button">Create Ruled Notebook</button>
+              <button id="emptySignInBtn" class="btn-outline" type="button">Sign in with Supabase / Google</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Ink & Notebook Studio View -->
+        <div id="studioView" class="studio-view hidden">
+          <div class="studio-header">
+            <div class="doc-meta-left">
+              <input id="activeTitleInput" class="doc-title-input" type="text" placeholder="Notebook title..." />
+              <span id="activePageBadge" class="page-badge">Page 1 / 1</span>
+            </div>
+
+            <!-- Ink Toolbar Bubble -->
+            <div class="ink-toolbar" role="toolbar" aria-label="Ink Tools">
+              <button class="tool-btn" id="undoBtn" type="button" title="Undo (Ctrl+Z)">Undo</button>
+              <button class="tool-btn" id="redoBtn" type="button" title="Redo (Ctrl+Y)">Redo</button>
+              <span class="tb-sep"></span>
+              <button class="tool-btn active" data-tool="FOUNTAIN_PEN" type="button" title="S-Pen Sharp Fountain Nib">Nib</button>
+              <button class="tool-btn" data-tool="PEN" type="button" title="Standard Pen">Pen</button>
+              <button class="tool-btn" data-tool="HIGHLIGHTER" type="button" title="Highlighter">Highlight</button>
+              <button class="tool-btn" data-tool="STROKE_ERASER" type="button" title="Stroke Eraser">S-Erase</button>
+              <button class="tool-btn" data-tool="PRECISION_ERASER" type="button" title="Precision Eraser">P-Erase</button>
+              <button class="tool-btn" data-tool="LASSO" type="button" title="Lasso Select">Lasso</button>
+              <button class="tool-btn" data-tool="SHAPE" type="button" title="Geometric Shapes">Shape</button>
+              <button class="tool-btn" data-tool="TEXT" type="button" title="Insert Text Box">Text</button>
+              <button class="tool-btn" data-tool="LASER" type="button" title="Presenter Laser">Laser</button>
+              <span class="tb-sep"></span>
+              <div id="colorSwatchRow" class="swatch-row"></div>
+              <input id="brushWidthSlider" class="width-slider" type="range" min="1" max="36" step="0.5" value="3.6" title="Brush Size" />
+              <button id="holdSnapToggle" class="tool-btn toggle-on" type="button" title="Hold stroke to snap straight line/circle/rect">Snap: ON</button>
+            </div>
+
+            <div class="doc-meta-right">
+              <select id="paperStyleSelect" class="compact-select" title="Paper Template"></select>
+              <select id="shapeKindSelect" class="compact-select hidden" title="Shape Tool Mode">
+                <option value="RECT">Rectangle</option>
+                <option value="LINE">Line</option>
+                <option value="ARROW">Arrow</option>
+                <option value="CIRCLE">Circle</option>
+                <option value="TRIANGLE">Triangle</option>
+                <option value="STAR">Star</option>
+              </select>
+              <button id="addPageBtn" class="tb-btn" type="button">+ Page</button>
+              <label class="tb-btn file-btn" title="Insert image onto page">
+                + Image
+                <input id="insertCanvasImageInput" type="file" accept="image/*" hidden />
+              </label>
+              <button id="voiceRecordBtn" class="tb-btn" type="button" title="Record Voice Clip">Mic</button>
+              <button id="splitPaneBtn" class="tb-btn" type="button" title="Toggle Split-Screen Reference Pane">Split</button>
+              <button id="zoomOutBtn" class="tb-btn" type="button">-</button>
+              <span id="zoomLabel" class="zoom-label">100%</span>
+              <button id="zoomInBtn" class="tb-btn" type="button">+</button>
+              <button id="exportPngBtn" class="tb-btn" type="button">PNG</button>
+              <button id="printPdfBtn" class="tb-btn" type="button">Print</button>
+            </div>
+          </div>
+
+          <div id="voiceBar" class="voice-bar hidden"></div>
+
+          <div id="dualStageContainer" class="dual-stage-container">
+            <div id="primaryCanvasHost" class="canvas-pane"></div>
+            <div id="secondaryCanvasPane" class="secondary-pane hidden">
+              <div class="secondary-pane-bar">
+                <select id="secondaryDocSelect" class="compact-select"></select>
+                <button id="closeSplitBtn" class="mini-action" type="button">Close Split</button>
+              </div>
+              <div id="secondaryCanvasHost" class="canvas-pane"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Keep Checklist View -->
+        <div id="keepView" class="keep-view hidden">
+          <div class="keep-card">
+            <input id="keepTitleInput" class="keep-title-input" type="text" placeholder="Keep note title..." />
+            <textarea id="keepBodyInput" class="keep-body-input" rows="5" placeholder="Write quick notes, formulas, or exam reminders..."></textarea>
+            <div class="keep-checklist-head">
+              <strong>Checklist</strong>
+              <button id="addCheckItemBtn" class="mini-action" type="button">+ Add Item</button>
+            </div>
+            <div id="keepChecklist" class="keep-checklist"></div>
+          </div>
+        </div>
+
+        <!-- Continuous PDF Bookshelf Reader View -->
+        <div id="bookReaderView" class="book-reader-view hidden">
+          <div class="reader-topbar">
+            <div>
+              <strong id="readerBookTitle">Book Title</strong>
+              <span id="readerBookProgress" class="page-badge">0%</span>
+            </div>
+            <div class="doc-meta-right">
+              <button id="readerFavBtn" class="tb-btn" type="button">Favorite</button>
+              <button id="readerBookmarkBtn" class="tb-btn" type="button">+ Bookmark Page</button>
+              <span id="readerBookmarkList" class="bookmark-pills"></span>
+            </div>
+          </div>
+          <div id="readerPdfScroll" class="reader-pdf-scroll"></div>
+        </div>
+
+        <!-- Me / Account & Cloud Sync Panel -->
+        <div id="meView" class="me-view hidden">
+          <div class="me-grid">
+            <div class="me-card">
+              <h3>Graphite Cloud Account (Supabase)</h3>
+              <p class="muted">Sign in with the same Google or email account used in the Graphite Android app (`tkdamyqpxlfcqvpxrdic.supabase.co`) to sync folders, fountain-pen strokes, notebooks, and bookshelf progress.</p>
+
+              <div id="signedOutPanel">
+                <button id="googleSignInBtn" class="btn-solid full" type="button">Continue with Google Account</button>
+                <div class="divider-or"><span>or Email &amp; Password</span></div>
+                <form id="emailAuthForm" class="auth-form">
+                  <input id="authEmail" type="email" placeholder="Email address" required />
+                  <input id="authPassword" type="password" placeholder="Password" required />
+                  <div style="display:flex;gap:10px">
+                    <button id="emailLoginBtn" class="btn-solid" type="submit" style="flex:1">Sign In</button>
+                    <button id="emailSignupBtn" class="btn-outline" type="button" style="flex:1">Create Account</button>
+                  </div>
+                </form>
+              </div>
+
+              <div id="signedInPanel" class="hidden">
+                <div class="account-badge">
+                  <div>
+                    <strong id="accountEmailText">Signed in</strong>
+                    <div id="accountUidText" class="muted mono-small"></div>
+                  </div>
+                  <button id="signOutBtn" class="mini-action danger" type="button">Sign Out</button>
+                </div>
+                <div class="sync-stats">
+                  <div><span>Notebooks</span><strong id="statNotebooks">0</strong></div>
+                  <div><span>Folders</span><strong id="statFolders">0</strong></div>
+                  <div><span>Books</span><strong id="statBooks">0</strong></div>
+                  <div><span>Last Sync</span><strong id="statLastSync">Never</strong></div>
+                </div>
+                <div style="display:flex;gap:10px;margin-top:14px">
+                  <button id="meSyncDeltaBtn" class="btn-solid" type="button" style="flex:1">Sync Deltas Now</button>
+                  <button id="meSyncFullBtn" class="btn-outline" type="button">Force Full Resync</button>
+                </div>
+              </div>
+              <p id="authFeedback" class="auth-feedback"></p>
+            </div>
+
+            <div class="me-card">
+              <h3>Android Tablet Companion</h3>
+              <p class="muted">Need S-Pen hover preview, hardware palm rejection, or background WorkManager sync on your Android tablet?</p>
+              <a class="btn-solid" style="display:inline-flex;margin-top:12px" href="https://github.com/ayushmanchakraborty254-create/Graphite/releases/latest/download/Graphite-v1.0.0.apk">
+                Download Graphite Android APK
+              </a>
+              <div style="margin-top:20px;padding-top:16px;border-top:1px solid var(--border)">
+                <strong>Local Browser Cache</strong>
+                <p class="muted">All sketches, folders, and PDFs work offline inside IndexedDB and queue automatically as dirty deltas until your next cloud sync.</p>
+                <button id="resetDemoBtn" class="btn-outline" type="button" style="margin-top:8px">Seed Sample Study Notebook</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Modal Host (New Notebook Cover/Template, Lock Prompt, Duplicate Prompt) -->
+  <div id="modalBackdrop" class="modal-backdrop hidden">
+    <div id="modalBox" class="modal-box"></div>
+  </div>
+
+  <script type="module" src="js/appMain.mjs"></script>
+</body>
+</html>

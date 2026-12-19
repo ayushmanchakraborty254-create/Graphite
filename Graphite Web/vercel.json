@@ -1,10 +1,10 @@
 {
   "cleanUrls": true,
   "rewrites": [
+    { "source": "/app", "destination": "/app.html" },
     { "source": "/privacy", "destination": "/privacy.html" },
     { "source": "/terms", "destination": "/terms.html" },
-    { "source": "/download", "destination": "/downloads/Graphite-v1.0.0.apk" },
-    { "source": "/sh", "destination": "/graphite.sh" }
+    { "source": "/download", "destination": "/downloads/Graphite-v1.0.0.apk" }
   ],
   "headers": [
     {
