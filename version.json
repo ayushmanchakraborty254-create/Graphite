@@ -1,8 +1,8 @@
 {
-  "versionCode": 126,
+  "versionCode": 128,
   "versionName": "1.0.0",
-  "commitSha": "ffe932d",
-  "commitMessage": "Fix multi-page eraser reticle, add hold-to-snap shapes, highlighter icon, tool persistence, and palm-zoom guard",
-  "buildDate": "2026-12-06 04:47 UTC",
+  "commitSha": "5dba11b",
+  "commitMessage": "Add Fountain Pen S-Pen tool, rebuild continuous PDF reader, fix Supabase sync, duplicate prompt, and app-wide bugs",
+  "buildDate": "2026-12-19 04:15 UTC",
   "downloadUrl": "https://github.com/ayushmanchakraborty254-create/Graphite/releases/download/latest/Graphite-v1.0.0.apk"
 }
