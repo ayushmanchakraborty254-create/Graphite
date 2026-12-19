@@ -407,6 +407,15 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     LaunchedEffect(Unit) {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            try {
+                                val app = GraphiteApplication.instance
+                                if (app.isGoogleAccountManagerInitialized) {
+                                    app.googleAccountManager.ensureAuthenticatedWithSupabase(context)
+                                }
+                                com.graphite.app.core.sync.GraphiteSyncScheduler.scheduleStartupSync(context)
+                            } catch (_: Throwable) {}
+                        }
                         while (true) {
                             try {
                                 appUpdateManager.checkForUpdates(context)
@@ -814,7 +823,13 @@ class MainActivity : ComponentActivity() {
         super.onStop()
         if (!GraphiteApplication.instance.safeWorkspaceMode) {
             try {
-                GraphiteApplication.instance.supabaseSyncManager.triggerAutoSync(debounceMs = 0L)
+                if (com.graphite.app.data.repository.GraphiteRepository.hasPendingDirtyChanges()) {
+                    com.graphite.app.core.sync.GraphiteSyncScheduler.scheduleDeltaSync(
+                        applicationContext,
+                        delayMs = 0L,
+                        requirePendingChanges = true
+                    )
+                }
             } catch (_: Throwable) {}
         }
     }

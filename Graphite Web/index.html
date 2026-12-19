@@ -17,8 +17,23 @@
   <meta property="og:description" content="Fluid digital notebook, stylus precision handwriting, and powerful PDF / E-Book reader for Android and Web.">
   <meta property="og:image" content="assets/logo.png">
   
-  <!-- Google Site Verification (Placeholder for Google Search Console & OAuth verification) -->
+  <!-- Google Site Verification & App Theme Meta (inspired by filee.sh) -->
   <meta name="google-site-verification" content="google-site-verification-token">
+  <meta name="theme-color" content="#ff5e1e" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0a0c10" media="(prefers-color-scheme: dark)">
+  <meta name="color-scheme" content="dark light">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "Graphite",
+    "applicationCategory": "ProductivityApplication",
+    "operatingSystem": "Android, Web",
+    "license": "https://opensource.org/licenses/MIT",
+    "downloadUrl": "https://github.com/ayushmanchakraborty254-create/Graphite/releases/latest/download/Graphite-v1.0.0.apk",
+    "description": "Free open-source stylus notebook, Fountain Pen ink workspace, continuous PDF bookshelf reader, and delta cloud sync."
+  }
+  </script>
 
   <!-- Google Fonts -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -58,6 +73,7 @@
       </ul>
 
       <div class="nav-actions">
+        <button class="btn btn-secondary btn-sm" id="siteThemeToggle" type="button" title="Toggle Light / Dark Theme">🌓 Theme</button>
         <a href="#studio" class="btn btn-secondary btn-sm" id="navTryStudio">✨ Open Studio</a>
         <a href="downloads/Graphite-v1.0.0.apk" download="Graphite-v1.0.0.apk" class="btn btn-primary btn-sm">
           <span>📥 Download APK</span>
@@ -85,7 +101,9 @@
     <div class="hero-cta-group">
       <a href="downloads/Graphite-v1.0.0.apk" download="Graphite-v1.0.0.apk" class="btn btn-primary btn-lg">
         <span>📥 Download Android APK</span>
-        <span style="font-size: 0.8rem; opacity: 0.85;">(24 MB)</span>
+      </a>
+      <a href="graphite.sh" download="graphite.sh" class="btn btn-secondary btn-lg">
+        <span>⌨️ Get graphite.sh</span>
       </a>
       <a href="#studio" class="btn btn-secondary btn-lg">
         <span>⚡ Launch Web Studio</span>
@@ -93,6 +111,20 @@
       <a href="https://github.com/ayushmanchakraborty254-create/Graphite" target="_blank" rel="noopener" class="btn btn-secondary btn-lg">
         <span>⭐ GitHub Repository</span>
       </a>
+    </div>
+
+    <!-- filee.sh-inspired CLI & Orbit Quick-Action Strip -->
+    <div class="sh-command-bar" role="region" aria-label="Graphite shell quick install">
+      <span class="sh-prompt">$</span>
+      <code id="shCommandText">curl -fsSL https://raw.githubusercontent.com/ayushmanchakraborty254-create/Graphite/main/Graphite%20Web/graphite.sh | sh -s install</code>
+      <button type="button" class="sh-copy-btn" id="copyShCmdBtn">Copy</button>
+    </div>
+
+    <div class="hero-orbit-ring" aria-label="Quick Studio Modes">
+      <a href="#studio" class="orbit-chip" data-quick-tab="canvas">✒️ Fountain Nib</a>
+      <a href="#reader" class="orbit-chip">📖 Continuous PDF</a>
+      <a href="#bookshelf" class="orbit-chip">📚 Bookshelf Sync</a>
+      <a href="graphite.sh" download="graphite.sh" class="orbit-chip">🛠️ graphite.sh CLI</a>
     </div>
 
     <div class="hero-stats">
@@ -636,6 +668,30 @@
           });
       });
     });
+
+    // filee.sh-style Theme Switcher & Copy Command Strip
+    const themeToggle = document.getElementById('siteThemeToggle');
+    if (themeToggle) {
+      const savedTheme = localStorage.getItem('graphite-web-theme');
+      if (savedTheme === 'light') {
+        document.documentElement.classList.add('light-theme');
+      }
+      themeToggle.addEventListener('click', () => {
+        const isLight = document.documentElement.classList.toggle('light-theme');
+        localStorage.setItem('graphite-web-theme', isLight ? 'light' : 'dark');
+      });
+    }
+
+    const copyBtn = document.getElementById('copyShCmdBtn');
+    const cmdText = document.getElementById('shCommandText');
+    if (copyBtn && cmdText) {
+      copyBtn.addEventListener('click', () => {
+        navigator.clipboard?.writeText(cmdText.textContent.trim()).then(() => {
+          copyBtn.textContent = 'Copied ✓';
+          setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1600);
+        });
+      });
+    }
   </script>
 </body>
 </html>

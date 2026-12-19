@@ -25,7 +25,9 @@ data class Book(
     val driveFolderName: String? = null,
     val coverImagePath: String? = null,
     val rootDriveFolderId: String? = null,
-    val hasBeenRead: Boolean = false
+    val hasBeenRead: Boolean = false,
+    val updatedAtMillis: Long = System.currentTimeMillis(),
+    val isDeleted: Boolean = false
 ) {
     val isCloudOnly: Boolean get() = filePath == null && !driveFileId.isNullOrBlank()
 }

@@ -51,6 +51,10 @@ class SupabaseAuthManager(
 
     fun isAuthenticated(): Boolean = currentSession != null
 
+    fun getSyncString(key: String): String? = secureStorage.getString("sync_meta_$key")
+
+    fun putSyncString(key: String, value: String) = secureStorage.putString("sync_meta_$key", value)
+
     fun hasVerifiedGoTrueSession(): Boolean {
         val session = currentSession ?: return false
         if (session.accessToken.isBlank() || session.accessToken == publishableKey) return false

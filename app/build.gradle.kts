@@ -162,8 +162,9 @@ dependencies {
     implementation(libs.androidx.room.ktx)
     ksp(libs.androidx.room.compiler)
 
-    // Coroutines
+    // Coroutines & WorkManager
     implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.androidx.work.runtime.ktx)
 
     // Security & Auth
     implementation(libs.androidx.security.crypto)

@@ -134,6 +134,11 @@ class GraphiteApplication : Application() {
         runInitStep("init_repository_storage") {
             com.graphite.app.data.repository.GraphiteRepository.initStorage(this)
         }
+        runInitStep("schedule_startup_delta_sync") {
+            if (!safeWorkspaceMode && !shouldStartInSafeMode) {
+                com.graphite.app.core.sync.GraphiteSyncScheduler.scheduleStartupSync(this)
+            }
+        }
         recordBreadcrumb("app_onCreate_done")
     }
 

@@ -90,12 +90,26 @@ class SupabaseSyncManager(
         val session = freshSessionResult.getOrNull() ?: authManager.currentSession
         val activeUid = authManager.currentUserId ?: session?.user?.id ?: graphiteRepository.getActiveUserId() ?: "user"
         val foldersRegistryId = getFolderRegistryId(activeUid)
+        val targetSyncUserId = graphiteRepository.getActiveUserId() ?: activeUid
+        val lastWatermark = authManager.getSyncString("watermark_$activeUid")?.toLongOrNull() ?: 0L
+        val binHashJsonStr = authManager.getSyncString("bin_hashes_$activeUid")
+        val uploadedBinHashes = try {
+            if (!binHashJsonStr.isNullOrBlank()) {
+                val obj = org.json.JSONObject(binHashJsonStr)
+                val map = mutableMapOf<String, String>()
+                for (k in obj.keys()) map[k] = obj.optString(k, "")
+                map
+            } else mutableMapOf()
+        } catch (_: Throwable) {
+            mutableMapOf()
+        }
 
         _syncStatus.value = SupabaseSyncStatus.Syncing
 
         try {
-            // 1. Fetch remote notes from Supabase for this user first
-            val remoteNotesResult = notesRepository.fetchNotes()
+            // 1. Fetch ONLY remote delta since last watermark (with small 2s clock-skew safety overlap for epoch millis)
+            val fetchSince = if (lastWatermark > 1_000_000_000L) (lastWatermark - 2_000L) else lastWatermark
+            val remoteNotesResult = notesRepository.fetchNotes(sinceUpdatedAtMillis = fetchSince)
             if (remoteNotesResult.isFailure) {
                 val ex = remoteNotesResult.exceptionOrNull()
                 _syncStatus.value = SupabaseSyncStatus.Error(ex?.message ?: "Failed to fetch remote notes")
@@ -104,7 +118,7 @@ class SupabaseSyncManager(
 
             val rawRemoteNotes = remoteNotesResult.getOrThrow()
 
-            // 1A. Reconcile folders from Supabase registry note
+            // 1A. Reconcile folders & nested subfolders from Supabase registry note (if present in delta)
             val foldersRegistryCandidates = rawRemoteNotes.filter {
                 !it.isDeleted && (
                     it.id == foldersRegistryId ||
@@ -113,7 +127,6 @@ class SupabaseSyncManager(
                 )
             }
             var folderRegistryParsedCleanly = true
-            val targetSyncUserId = graphiteRepository.getActiveUserId() ?: activeUid
             for (foldersRegistryNote in foldersRegistryCandidates.sortedBy { it.updatedAtMillis }) {
                 try {
                     val line = foldersRegistryNote.previewLines.find { it.contains("[GRAPHITE_FOLDERS_START]") }
@@ -144,42 +157,78 @@ class SupabaseSyncManager(
                 }
             }
 
-            val remoteNotes = rawRemoteNotes.filter {
+            // 1B. Reconcile remote Bookshelf books from delta rows
+            val remoteBookRows = rawRemoteNotes.filter {
+                it.folderId == "__GRAPHITE_BOOK__" || it.previewLines.any { line -> line.startsWith("[GRAPHITE_BOOK:") }
+            }
+            val remoteBooks = remoteBookRows.mapNotNull { notesRepository.parseBookFromNote(it) }
+            if (remoteBooks.isNotEmpty()) {
+                graphiteRepository.reconcileRemoteBooks(remoteBooks, targetUserId = targetSyncUserId)
+            }
+            val remoteBookCloudMap = remoteBookRows.associateBy { it.id }
+
+            // 1C. Remaining rows are Notes
+            val cleanRemoteNotes = rawRemoteNotes.filter {
                 it.id != foldersRegistryId &&
                 it.id != "graphite_folders_registry" &&
-                it.title != "__GRAPHITE_FOLDERS__"
+                it.title != "__GRAPHITE_FOLDERS__" &&
+                it.folderId != "__GRAPHITE_BOOK__" &&
+                it.previewLines.none { line -> line.startsWith("[GRAPHITE_BOOK:") }
             }
-
-            val cleanRemoteNotes = remoteNotes
             val remoteMap = cleanRemoteNotes.associateBy { it.id }
 
-            // 2. Identify local notes that are genuinely newer than remote or local-only (prevent resurrecting cloud tombstones)
+            // 2. Identify ONLY changed/added/deleted local notes (never re-upload untouched notes)
             val localNotes = graphiteRepository.getAllNotesForActiveUser()
+            val dirtyNoteIds = graphiteRepository.getDirtyNoteIds(targetSyncUserId)
+            val isFullBaseline = lastWatermark <= 0L
+
             val pendingLocalNotesToUpload = localNotes.filter { local ->
                 val remote = remoteMap[local.id]
-                if (remote == null) {
-                    !local.isDeleted
-                } else if (remote.isDeleted) {
-                    false // Never re-upload if cloud already has a deletion tombstone
-                } else {
+                if (remote != null && remote.isDeleted) {
+                    false // Never resurrect cloud tombstones
+                } else if (remote != null) {
                     local.updatedAtMillis > remote.updatedAtMillis ||
-                    (local.updatedAtMillis >= remote.updatedAtMillis && local.mimeType != null && remote.mimeType == null) ||
-                    (local.folderId != remote.folderId && local.updatedAtMillis >= remote.updatedAtMillis)
+                        (local.updatedAtMillis >= remote.updatedAtMillis && local.mimeType != null && remote.mimeType == null) ||
+                        (local.folderId != remote.folderId && local.updatedAtMillis >= remote.updatedAtMillis)
+                } else if (isFullBaseline) {
+                    !local.isDeleted
+                } else {
+                    local.id in dirtyNoteIds || (!local.isDeleted && local.updatedAtMillis > lastWatermark)
                 }
             }
 
-            // 3. Upload only newer/dirty local notes to Supabase via idempotent upsert
-            // (Avoids blindly overwriting newer remote edits with stale local versions)
-            if (pendingLocalNotesToUpload.isNotEmpty()) {
-                notesRepository.upsertNotes(pendingLocalNotesToUpload).getOrThrow()
+            // Compute attachment hashes so untouched PDFs/audio are NOT re-uploaded when only strokes/metadata changed
+            val skipNoteAttachmentIds = mutableSetOf<String>()
+            val computedNoteHashes = mutableMapOf<String, String>()
+            for (note in pendingLocalNotesToUpload) {
+                val f = note.filePath?.let { java.io.File(it) }
+                if (f != null && f.exists()) {
+                    val hash = notesRepository.computeFileSha256(f)
+                    if (hash != null) {
+                        computedNoteHashes[note.id] = hash
+                        if (uploadedBinHashes[note.id] == hash) {
+                            skipNoteAttachmentIds.add(note.id)
+                        }
+                    }
+                }
             }
 
-            // 3A. Upload latest local folders registry note to Supabase only when needed and safe
+            // 3. Upload only dirty/new/updated local notes via idempotent upsert
+            if (pendingLocalNotesToUpload.isNotEmpty()) {
+                notesRepository.upsertNotes(pendingLocalNotesToUpload, skipAttachmentIds = skipNoteAttachmentIds).getOrThrow()
+                computedNoteHashes.forEach { (id, hash) -> uploadedBinHashes[id] = hash }
+            }
+
+            // 3A. Upload local folders & nested subfolders registry ONLY when folders/subfolders actually changed
             val localFolders = graphiteRepository.getAllFoldersForActiveUser(includeDeleted = true)
+            val foldersDirty = graphiteRepository.isFoldersDirty(targetSyncUserId)
+            var uploadedFolders = false
             if (folderRegistryParsedCleanly && localFolders.isNotEmpty()) {
                 val maxLocalFolderUpdate = localFolders.maxOfOrNull { it.updatedAtMillis } ?: 0L
                 val existingCloudRegistry = foldersRegistryCandidates.firstOrNull { it.id == foldersRegistryId }
-                val needsFolderUpload = existingCloudRegistry == null || maxLocalFolderUpdate > existingCloudRegistry.updatedAtMillis
+                val needsFolderUpload = foldersDirty ||
+                    (isFullBaseline && (existingCloudRegistry == null || maxLocalFolderUpdate > existingCloudRegistry.updatedAtMillis)) ||
+                    (!isFullBaseline && maxLocalFolderUpdate > lastWatermark)
                 if (needsFolderUpload) {
                     val fArr = JSONArray()
                     for (f in localFolders) {
@@ -197,12 +246,79 @@ class SupabaseSyncManager(
                     if (upsertResult.isFailure) {
                         val err = upsertResult.exceptionOrNull()
                         android.util.Log.e("SupabaseSyncManager", "Failed to upsert folder registry note: ${err?.message}", err)
+                    } else {
+                        uploadedFolders = true
                     }
                 }
             }
 
-            // 4. Reconcile remote changes into local workspace (Last-Write-Wins and Tombstones)
-            graphiteRepository.reconcileRemoteNotes(cleanRemoteNotes)
+            // 3B. Upload only dirty/new/updated Bookshelf books (metadata, reading progress, PDFs & tombstones)
+            val localBooks = graphiteRepository.getAllBooksForActiveUser(includeDeleted = true)
+            val dirtyBookIds = graphiteRepository.getDirtyBookIds(targetSyncUserId)
+            val pendingLocalBooks = localBooks.filter { book ->
+                val cloudRowId = notesRepository.getBookCloudRowId(userId = activeUid, bookId = book.id)
+                val remoteRow = remoteBookCloudMap[cloudRowId]
+                if (remoteRow != null && remoteRow.isDeleted) {
+                    false
+                } else if (remoteRow != null) {
+                    book.updatedAtMillis > remoteRow.updatedAtMillis
+                } else if (isFullBaseline) {
+                    !book.isDeleted
+                } else {
+                    book.id in dirtyBookIds || (!book.isDeleted && book.updatedAtMillis > lastWatermark)
+                }
+            }
+
+            if (pendingLocalBooks.isNotEmpty()) {
+                val skipBookAttachmentIds = mutableSetOf<String>()
+                val computedBookHashes = mutableMapOf<String, String>()
+                val serializedBooks = pendingLocalBooks.map { book ->
+                    val asNote = notesRepository.serializeBookAsNote(book, activeUid)
+                    val f = book.filePath?.let { java.io.File(it) }
+                    if (f != null && f.exists() && !book.isDeleted) {
+                        val hash = notesRepository.computeFileSha256(f)
+                        if (hash != null) {
+                            computedBookHashes[asNote.id] = hash
+                            if (uploadedBinHashes["book_${book.id}"] == hash) {
+                                skipBookAttachmentIds.add(asNote.id)
+                            }
+                        }
+                    }
+                    asNote
+                }
+                notesRepository.upsertNotes(serializedBooks, skipAttachmentIds = skipBookAttachmentIds).getOrThrow()
+                pendingLocalBooks.forEach { book ->
+                    val rowId = notesRepository.getBookCloudRowId(activeUid, book.id)
+                    computedBookHashes[rowId]?.let { hash ->
+                        uploadedBinHashes["book_${book.id}"] = hash
+                    }
+                }
+            }
+
+            // 4. Reconcile remote note deltas into local workspace (Last-Write-Wins and Tombstones)
+            if (cleanRemoteNotes.isNotEmpty()) {
+                graphiteRepository.reconcileRemoteNotes(cleanRemoteNotes, targetUserId = targetSyncUserId)
+            }
+
+            // 5. Persist binary hashes, advance delta watermark, and clear synced dirty flags
+            val hashObj = org.json.JSONObject()
+            uploadedBinHashes.forEach { (k, v) -> hashObj.put(k, v) }
+            authManager.putSyncString("bin_hashes_$activeUid", hashObj.toString())
+
+            val maxRemoteMillis = rawRemoteNotes.maxOfOrNull { it.updatedAtMillis } ?: 0L
+            val maxUploadedNoteMillis = pendingLocalNotesToUpload.maxOfOrNull { it.updatedAtMillis } ?: 0L
+            val maxUploadedBookMillis = pendingLocalBooks.maxOfOrNull { it.updatedAtMillis } ?: 0L
+            val nextWatermark = maxOf(lastWatermark, maxRemoteMillis, maxUploadedNoteMillis, maxUploadedBookMillis)
+            if (nextWatermark > 0L) {
+                authManager.putSyncString("watermark_$activeUid", nextWatermark.toString())
+            }
+
+            graphiteRepository.clearDirtyState(
+                userId = targetSyncUserId,
+                syncedNoteIds = pendingLocalNotesToUpload.mapTo(HashSet()) { it.id },
+                syncedBookIds = pendingLocalBooks.mapTo(HashSet()) { it.id },
+                syncedFolders = uploadedFolders || (isFullBaseline && localFolders.isEmpty())
+            )
 
             val activeNotesCount = graphiteRepository.getAllNotesForActiveUser().count { !it.isDeleted }
             _syncStatus.value = SupabaseSyncStatus.Success(activeNotesCount)

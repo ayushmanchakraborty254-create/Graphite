@@ -142,6 +142,14 @@ fun BookshelfScreen(
         selectedCategory = "All Books"
         selectedBookIds = emptySet()
         driveManager.refreshBookshelfFolders()
+        if (googleUser != null && !GraphiteApplication.instance.safeWorkspaceMode) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                try {
+                    googleAccountManager.ensureAuthenticatedWithSupabase(context)
+                    com.graphite.app.core.sync.GraphiteSyncScheduler.scheduleStartupSync(context)
+                } catch (_: Throwable) {}
+            }
+        }
     }
 
     val fileImportLauncher = rememberLauncherForActivityResult(

@@ -112,7 +112,164 @@ class SupabaseNotesRepository(
         return encoded.replace("%5D", "]").replace("%3B", ";").replace("%25", "%")
     }
 
-    suspend fun fetchNotes(): Result<List<NotebookItem>> = withContext(ioDispatcher) {
+    fun computeFileSha256(file: File): String? {
+        if (!file.exists() || !file.isFile || file.length() <= 0L) return null
+        return try {
+            val md = java.security.MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val buf = ByteArray(8192)
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    md.update(buf, 0, read)
+                }
+            }
+            md.digest().joinToString("") { "%02x".format(it) }
+        } catch (_: Throwable) {
+            "${file.length()}_${file.lastModified()}"
+        }
+    }
+
+    fun getBookCloudRowId(userId: String, bookId: String): String {
+        return java.util.UUID.nameUUIDFromBytes("graphite_book_${userId}_$bookId".toByteArray()).toString()
+    }
+
+    fun serializeBookAsNote(
+        book: com.graphite.app.data.model.Book,
+        userId: String
+    ): NotebookItem {
+        val encodedMeta = listOf(
+            "id=${escapeTagField(book.id)}",
+            "title=${escapeTagField(book.title)}",
+            "author=${escapeTagField(book.author)}",
+            "prog=${book.progressPercent}",
+            "totalCh=${book.totalChapters}",
+            "curCh=${book.currentChapter}",
+            "lastRead=${book.lastReadTimeMillis}",
+            "hasRead=${book.hasBeenRead}",
+            "bm=${book.isBookmarked}",
+            "fav=${book.isFavorite}",
+            "cov=${escapeTagField(book.coverType.name)}",
+            "mime=${escapeTagField(book.mimeType)}",
+            "driveId=${escapeTagField(book.driveFileId ?: "")}",
+            "driveFolderId=${escapeTagField(book.driveFolderId ?: "")}",
+            "driveFolderName=${escapeTagField(book.driveFolderName ?: "")}",
+            "rootDriveFolderId=${escapeTagField(book.rootDriveFolderId ?: "")}",
+            "updated=${book.updatedAtMillis}",
+            "del=${book.isDeleted}"
+        ).joinToString(";")
+
+        return NotebookItem(
+            id = getBookCloudRowId(userId, book.id),
+            userId = userId,
+            title = "__GRAPHITE_BOOK__:${book.title}",
+            folderId = "__GRAPHITE_BOOK__",
+            paperStyle = PaperStyle.BLANK,
+            pageCount = book.totalChapters.coerceAtLeast(1),
+            createdAtMillis = book.updatedAtMillis,
+            updatedAtMillis = book.updatedAtMillis,
+            updatedAtFormatted = "Synced",
+            previewLines = listOf("[GRAPHITE_BOOK:$encodedMeta]"),
+            filePath = if (book.isDeleted) null else book.filePath,
+            mimeType = if (book.isDeleted) null else book.mimeType.ifBlank { "application/pdf" },
+            originalFileName = book.filePath?.let { File(it).name } ?: "${book.title}.pdf",
+            isDeleted = book.isDeleted
+        )
+    }
+
+    fun parseBookFromNote(note: NotebookItem): com.graphite.app.data.model.Book? {
+        val tagLine = note.previewLines.firstOrNull { it.startsWith("[GRAPHITE_BOOK:") } ?: return null
+        val content = tagLine.removePrefix("[GRAPHITE_BOOK:").removeSuffix("]")
+        val parts = content.split(';')
+        var id = note.id
+        var title = note.title.removePrefix("__GRAPHITE_BOOK__:")
+        var author = "Unknown Author"
+        var prog = 0
+        var totalCh = 1
+        var curCh = 1
+        var lastRead = 0L
+        var hasRead = false
+        var bm = false
+        var fav = false
+        var cov = com.graphite.app.data.model.BookCoverType.CUSTOM
+        var mime = "application/pdf"
+        var driveId: String? = null
+        var driveFolderId: String? = null
+        var driveFolderName: String? = null
+        var rootDriveFolderId: String? = null
+        var updated = note.updatedAtMillis
+        var del = note.isDeleted
+
+        for (p in parts) {
+            when {
+                p.startsWith("id=") -> id = unescapeTagField(p.removePrefix("id="))
+                p.startsWith("title=") -> title = unescapeTagField(p.removePrefix("title="))
+                p.startsWith("author=") -> author = unescapeTagField(p.removePrefix("author="))
+                p.startsWith("prog=") -> prog = p.removePrefix("prog=").toIntOrNull() ?: 0
+                p.startsWith("totalCh=") -> totalCh = p.removePrefix("totalCh=").toIntOrNull() ?: 1
+                p.startsWith("curCh=") -> curCh = p.removePrefix("curCh=").toIntOrNull() ?: 1
+                p.startsWith("lastRead=") -> lastRead = p.removePrefix("lastRead=").toLongOrNull() ?: 0L
+                p.startsWith("hasRead=") -> hasRead = p.removePrefix("hasRead=").toBoolean()
+                p.startsWith("bm=") -> bm = p.removePrefix("bm=").toBoolean()
+                p.startsWith("fav=") -> fav = p.removePrefix("fav=").toBoolean()
+                p.startsWith("cov=") -> cov = try {
+                    com.graphite.app.data.model.BookCoverType.valueOf(unescapeTagField(p.removePrefix("cov=")))
+                } catch (_: Exception) { com.graphite.app.data.model.BookCoverType.CUSTOM }
+                p.startsWith("mime=") -> mime = unescapeTagField(p.removePrefix("mime="))
+                p.startsWith("driveId=") -> driveId = unescapeTagField(p.removePrefix("driveId=")).takeIf { it.isNotBlank() }
+                p.startsWith("driveFolderId=") -> driveFolderId = unescapeTagField(p.removePrefix("driveFolderId=")).takeIf { it.isNotBlank() }
+                p.startsWith("driveFolderName=") -> driveFolderName = unescapeTagField(p.removePrefix("driveFolderName=")).takeIf { it.isNotBlank() }
+                p.startsWith("rootDriveFolderId=") -> rootDriveFolderId = unescapeTagField(p.removePrefix("rootDriveFolderId=")).takeIf { it.isNotBlank() }
+                p.startsWith("updated=") -> updated = p.removePrefix("updated=").toLongOrNull() ?: updated
+                p.startsWith("del=") -> del = p.removePrefix("del=").toBoolean()
+            }
+        }
+
+        // Move materialized attachment from imported_notes into books folder if needed
+        var resolvedPath = note.filePath
+        if (resolvedPath != null && resolvedPath.contains("imported_notes")) {
+            try {
+                val src = File(resolvedPath)
+                if (src.exists()) {
+                    val context = try { com.graphite.app.GraphiteApplication.instance } catch (_: Throwable) { null }
+                    if (context != null) {
+                        val booksDir = File(context.filesDir, "books").apply { mkdirs() }
+                        val safeName = "sup_${id}_${src.name.replace("[^a-zA-Z0-9._-]".toRegex(), "_")}"
+                        val dest = File(booksDir, safeName)
+                        if (!dest.exists() || dest.length() != src.length()) {
+                            src.copyTo(dest, overwrite = true)
+                        }
+                        resolvedPath = dest.absolutePath
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
+
+        return com.graphite.app.data.model.Book(
+            id = id,
+            title = title,
+            author = author,
+            progressPercent = prog,
+            coverType = cov,
+            lastReadTimeMillis = lastRead,
+            totalChapters = totalCh,
+            currentChapter = curCh,
+            filePath = if (del) null else resolvedPath,
+            mimeType = mime,
+            isBookmarked = bm,
+            isFavorite = fav,
+            driveFileId = driveId,
+            userId = note.userId,
+            driveFolderId = driveFolderId,
+            driveFolderName = driveFolderName,
+            rootDriveFolderId = rootDriveFolderId,
+            hasBeenRead = hasRead,
+            updatedAtMillis = updated,
+            isDeleted = del
+        )
+    }
+
+    suspend fun fetchNotes(sinceUpdatedAtMillis: Long = 0L): Result<List<NotebookItem>> = withContext(ioDispatcher) {
         try {
             val session = getAuthenticatedSession()
             val userId = authManager.currentUserId ?: session.user.id
@@ -120,9 +277,15 @@ class SupabaseNotesRepository(
                 return@withContext Result.success(emptyList())
             }
 
+            val queryUrl = if (sinceUpdatedAtMillis > 0L) {
+                "$baseUrl/rest/v1/notebooks?user_id=eq.$userId&updated_at_millis=gt.$sinceUpdatedAtMillis&order=updated_at_millis.asc&select=*"
+            } else {
+                "$baseUrl/rest/v1/notebooks?user_id=eq.$userId&select=*"
+            }
+
             executeWithRetry { token ->
                 Request.Builder()
-                    .url("$baseUrl/rest/v1/notebooks?user_id=eq.$userId&select=*")
+                    .url(queryUrl)
                     .header("apikey", publishableKey)
                     .header("Authorization", "Bearer $token")
                     .header("Accept", "application/json")
@@ -343,7 +506,10 @@ class SupabaseNotesRepository(
         }
     }
 
-    suspend fun upsertNotes(notebooks: List<NotebookItem>): Result<List<NotebookItem>> = withContext(ioDispatcher) {
+    suspend fun upsertNotes(
+        notebooks: List<NotebookItem>,
+        skipAttachmentIds: Set<String> = emptySet()
+    ): Result<List<NotebookItem>> = withContext(ioDispatcher) {
         if (notebooks.isEmpty()) return@withContext Result.success(emptyList())
 
         try {
@@ -372,12 +538,13 @@ class SupabaseNotesRepository(
                 }
 
                 val effectivePreviewLines = mutableListOf(metaHeader)
+                val skipBinary = notebook.id in skipAttachmentIds
 
-                // Embed voice notes (skip heavy binaries for deleted tombstones)
+                // Embed voice notes & attachments (skip heavy binaries for deleted tombstones or unchanged file hashes)
                 if (!notebook.isDeleted) {
                     notebook.voiceNotes.forEach { clip ->
                         val f = File(clip.filePath)
-                        val base64 = if (f.exists() && f.length() in 1..(6 * 1024 * 1024)) {
+                        val base64 = if (!skipBinary && f.exists() && f.length() in 1..(6 * 1024 * 1024)) {
                             try {
                                 android.util.Base64.encodeToString(f.readBytes(), android.util.Base64.NO_WRAP)
                             } catch (_: Exception) { "" }
@@ -389,10 +556,11 @@ class SupabaseNotesRepository(
                     if (notebook.mimeType != null) {
                         val f = notebook.filePath?.let { File(it) }
                         val namePart = if (f != null) ";name=${escapeTagField(notebook.originalFileName ?: f.name)}" else ""
-                        val fileMetaHeader = "[GRAPHITE_DOC:mime=${escapeTagField(notebook.mimeType)}$namePart;pages=${notebook.pageCount}]"
+                        val fileHashPart = f?.let { computeFileSha256(it) }?.let { ";hash=${escapeTagField(it)}" } ?: ""
+                        val fileMetaHeader = "[GRAPHITE_DOC:mime=${escapeTagField(notebook.mimeType)}$namePart;pages=${notebook.pageCount}$fileHashPart]"
                         effectivePreviewLines.add(fileMetaHeader)
-                        // If file exists and size is <= 8MB, embed Base64 so second device materializes file
-                        if (f != null && f.exists() && f.length() in 1..(8 * 1024 * 1024)) {
+                        // Upload Base64 file bytes ONLY when the binary changed or hasn't been uploaded yet
+                        if (!skipBinary && f != null && f.exists() && f.length() in 1..(8 * 1024 * 1024)) {
                             try {
                                 val b64 = android.util.Base64.encodeToString(f.readBytes(), android.util.Base64.NO_WRAP)
                                 effectivePreviewLines.add("[GRAPHITE_DATA:$b64]")

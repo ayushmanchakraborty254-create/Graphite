@@ -85,8 +85,74 @@ object GraphiteRepository {
     private val userNotebooksMap = mutableMapOf<String, MutableList<NotebookItem>>()
     private val userBooksMap = mutableMapOf<String, MutableList<Book>>()
     private val userFoldersMap = mutableMapOf<String, MutableList<FolderItem>>()
+    private val dirtyNoteIdsMap = mutableMapOf<String, MutableSet<String>>()
+    private val dirtyBookIdsMap = mutableMapOf<String, MutableSet<String>>()
+    private val dirtyFoldersFlagMap = mutableMapOf<String, Boolean>()
     @Volatile
     private var activeUserId: String? = null
+
+    private fun markNoteDirtyLocked(userId: String, noteId: String) {
+        dirtyNoteIdsMap.getOrPut(userId) { mutableSetOf() }.add(noteId)
+    }
+
+    private fun markBookDirtyLocked(userId: String, bookId: String) {
+        dirtyBookIdsMap.getOrPut(userId) { mutableSetOf() }.add(bookId)
+    }
+
+    private fun markFoldersDirtyLocked(userId: String) {
+        dirtyFoldersFlagMap[userId] = true
+    }
+
+    fun getDirtyNoteIds(userId: String? = activeUserId): Set<String> = synchronized(repoLock) {
+        val uid = userId ?: return@synchronized emptySet()
+        dirtyNoteIdsMap[uid]?.toSet() ?: emptySet()
+    }
+
+    fun getDirtyBookIds(userId: String? = activeUserId): Set<String> = synchronized(repoLock) {
+        val uid = userId ?: return@synchronized emptySet()
+        dirtyBookIdsMap[uid]?.toSet() ?: emptySet()
+    }
+
+    fun isFoldersDirty(userId: String? = activeUserId): Boolean = synchronized(repoLock) {
+        val uid = userId ?: return@synchronized false
+        dirtyFoldersFlagMap[uid] == true
+    }
+
+    fun clearDirtyState(
+        userId: String? = activeUserId,
+        syncedNoteIds: Set<String> = emptySet(),
+        syncedBookIds: Set<String> = emptySet(),
+        syncedFolders: Boolean = false
+    ) {
+        val uid = userId ?: return
+        var changed = false
+        synchronized(repoLock) {
+            if (syncedNoteIds.isNotEmpty()) {
+                val noteSet = dirtyNoteIdsMap[uid]
+                if (noteSet != null && noteSet.removeAll(syncedNoteIds)) {
+                    changed = true
+                }
+            }
+            if (syncedBookIds.isNotEmpty()) {
+                val bookSet = dirtyBookIdsMap[uid]
+                if (bookSet != null && bookSet.removeAll(syncedBookIds)) {
+                    changed = true
+                }
+            }
+            if (syncedFolders && dirtyFoldersFlagMap[uid] == true) {
+                dirtyFoldersFlagMap[uid] = false
+                changed = true
+            }
+        }
+        if (changed) saveToDisk()
+    }
+
+    fun hasPendingDirtyChanges(userId: String? = activeUserId): Boolean = synchronized(repoLock) {
+        val uid = userId ?: return@synchronized false
+        (dirtyNoteIdsMap[uid]?.isNotEmpty() == true) ||
+            (dirtyBookIdsMap[uid]?.isNotEmpty() == true) ||
+            (dirtyFoldersFlagMap[uid] == true)
+    }
 
     private val _notebooks = MutableStateFlow<List<NotebookItem>>(emptyList())
     val notebooks: StateFlow<List<NotebookItem>> = _notebooks.asStateFlow()
@@ -135,7 +201,7 @@ object GraphiteRepository {
 
                 // 2. Partitioned Books: Load books strictly for currentUid (NEVER migrate books across accounts)
                 val userBooks = userBooksMap.getOrPut(currentUid) { mutableListOf() }
-                _books.value = userBooks.toList()
+                _books.value = userBooks.filter { !it.isDeleted }
                 if (cleanBookDuplicatesAndGhostsLocked()) {
                     didChangeOnSwitch = true
                 }
@@ -185,6 +251,9 @@ object GraphiteRepository {
             userNotebooksMap.clear()
             userBooksMap.clear()
             userFoldersMap.clear()
+            dirtyNoteIdsMap.clear()
+            dirtyBookIdsMap.clear()
+            dirtyFoldersFlagMap.clear()
             _notebooks.value = emptyList()
             _books.value = emptyList()
             _folders.value = emptyList()
@@ -265,43 +334,64 @@ object GraphiteRepository {
     }
 
     fun toggleBookmarkBook(id: String) {
+        val now = System.currentTimeMillis()
+        var changed = false
         synchronized(repoLock) {
             val currentUid = activeUserId ?: "guest"
             val userBookList = userBooksMap.getOrPut(currentUid) { mutableListOf() }
             for (i in userBookList.indices) {
                 if (userBookList[i].id == id) {
-                    userBookList[i] = userBookList[i].copy(isBookmarked = !userBookList[i].isBookmarked)
+                    userBookList[i] = userBookList[i].copy(isBookmarked = !userBookList[i].isBookmarked, updatedAtMillis = now)
+                    markBookDirtyLocked(currentUid, id)
+                    changed = true
                 }
             }
-            _books.value = userBookList.toList()
+            _books.value = userBookList.filter { !it.isDeleted }
         }
-        saveToDisk()
+        if (changed) {
+            saveToDisk()
+            triggerSupabaseAutoSync(debounceMs = 400L)
+        }
     }
 
     fun toggleFavoriteBook(id: String) {
+        val now = System.currentTimeMillis()
+        var changed = false
         synchronized(repoLock) {
             val currentUid = activeUserId ?: "guest"
             val userBookList = userBooksMap.getOrPut(currentUid) { mutableListOf() }
             for (i in userBookList.indices) {
                 if (userBookList[i].id == id) {
-                    userBookList[i] = userBookList[i].copy(isFavorite = !userBookList[i].isFavorite)
+                    userBookList[i] = userBookList[i].copy(isFavorite = !userBookList[i].isFavorite, updatedAtMillis = now)
+                    markBookDirtyLocked(currentUid, id)
+                    changed = true
                 }
             }
-            _books.value = userBookList.toList()
+            _books.value = userBookList.filter { !it.isDeleted }
         }
-        saveToDisk()
+        if (changed) {
+            saveToDisk()
+            triggerSupabaseAutoSync(debounceMs = 400L)
+        }
     }
 
     fun deleteBook(id: String) {
+        val now = System.currentTimeMillis()
         var filePathToDelete: String? = null
+        var changed = false
         synchronized(repoLock) {
             val currentUid = activeUserId ?: "guest"
             val userBookList = userBooksMap.getOrPut(currentUid) { mutableListOf() }
-            val currentBook = userBookList.find { it.id == id }
-            filePathToDelete = currentBook?.filePath
-            userBookList.removeAll { it.id == id }
-            _books.value = userBookList.toList()
-            _stats.update { it.copy(totalBooks = _books.value.size) }
+            val idx = userBookList.indexOfFirst { it.id == id }
+            if (idx != -1) {
+                val currentBook = userBookList[idx]
+                filePathToDelete = currentBook.filePath
+                userBookList[idx] = currentBook.copy(isDeleted = true, filePath = null, updatedAtMillis = now)
+                markBookDirtyLocked(currentUid, id)
+                _books.value = userBookList.filter { !it.isDeleted }
+                _stats.update { it.copy(totalBooks = _books.value.size) }
+                changed = true
+            }
         }
         filePathToDelete?.let { path ->
             try {
@@ -309,28 +399,44 @@ object GraphiteRepository {
                 if (f.exists()) f.delete()
             } catch (_: Throwable) {}
         }
-        saveToDisk()
+        if (changed) {
+            saveToDisk()
+            triggerSupabaseAutoSync(debounceMs = 300L)
+        }
     }
 
     fun updateBookProgress(id: String, progress: Int) {
+        val now = System.currentTimeMillis()
+        var changed = false
         synchronized(repoLock) {
             val currentUid = activeUserId ?: "guest"
             val userBookList = userBooksMap.getOrPut(currentUid) { mutableListOf() }
             for (i in userBookList.indices) {
                 if (userBookList[i].id == id) {
-                    userBookList[i] = userBookList[i].copy(
-                        progressPercent = progress.coerceIn(0, 100),
-                        lastReadTimeMillis = System.currentTimeMillis(),
-                        hasBeenRead = true
-                    )
+                    val clamped = progress.coerceIn(0, 100)
+                    if (userBookList[i].progressPercent != clamped || !userBookList[i].hasBeenRead) {
+                        userBookList[i] = userBookList[i].copy(
+                            progressPercent = clamped,
+                            lastReadTimeMillis = now,
+                            hasBeenRead = true,
+                            updatedAtMillis = now
+                        )
+                        markBookDirtyLocked(currentUid, id)
+                        changed = true
+                    }
                 }
             }
-            _books.value = userBookList.toList()
+            _books.value = userBookList.filter { !it.isDeleted }
         }
-        saveToDisk()
+        if (changed) {
+            saveToDisk()
+            triggerSupabaseAutoSync(debounceMs = 1000L)
+        }
     }
 
     fun markBookAsRead(id: String) {
+        val now = System.currentTimeMillis()
+        var changed = false
         synchronized(repoLock) {
             val currentUid = activeUserId ?: "guest"
             val userBookList = userBooksMap.getOrPut(currentUid) { mutableListOf() }
@@ -338,16 +444,24 @@ object GraphiteRepository {
                 if (userBookList[i].id == id) {
                     userBookList[i] = userBookList[i].copy(
                         hasBeenRead = true,
-                        lastReadTimeMillis = System.currentTimeMillis()
+                        lastReadTimeMillis = now,
+                        updatedAtMillis = now
                     )
+                    markBookDirtyLocked(currentUid, id)
+                    changed = true
                 }
             }
-            _books.value = userBookList.toList()
+            _books.value = userBookList.filter { !it.isDeleted }
         }
-        saveToDisk()
+        if (changed) {
+            saveToDisk()
+            triggerSupabaseAutoSync(debounceMs = 800L)
+        }
     }
 
     fun removeBookFromRecents(id: String) {
+        val now = System.currentTimeMillis()
+        var changed = false
         synchronized(repoLock) {
             val currentUid = activeUserId ?: "guest"
             val userBookList = userBooksMap.getOrPut(currentUid) { mutableListOf() }
@@ -355,38 +469,50 @@ object GraphiteRepository {
                 if (userBookList[i].id == id) {
                     userBookList[i] = userBookList[i].copy(
                         hasBeenRead = false,
-                        lastReadTimeMillis = 0L
+                        lastReadTimeMillis = 0L,
+                        updatedAtMillis = now
                     )
+                    markBookDirtyLocked(currentUid, id)
+                    changed = true
                 }
             }
-            _books.value = userBookList.toList()
+            _books.value = userBookList.filter { !it.isDeleted }
         }
-        saveToDisk()
+        if (changed) {
+            saveToDisk()
+            triggerSupabaseAutoSync(debounceMs = 500L)
+        }
     }
 
     fun addBook(title: String, author: String, content: String): Book {
+        val now = System.currentTimeMillis()
         val newBook = Book(
             title = disambiguateBookTitle(title),
             author = author,
             progressPercent = 0,
             coverType = BookCoverType.CUSTOM,
             content = content,
-            userId = activeUserId ?: "guest"
+            userId = activeUserId ?: "guest",
+            updatedAtMillis = now
         )
         return addBook(newBook)
     }
 
     fun addBook(book: Book): Book {
+        val now = System.currentTimeMillis()
         val resultingBook: Book
         synchronized(repoLock) {
             val currentUid = activeUserId ?: "guest"
             val userBookList = userBooksMap.getOrPut(currentUid) { mutableListOf() }
-            val scopedBook = if (book.userId.isNullOrBlank()) book.copy(userId = currentUid) else book
+            val scopedBook = (if (book.userId.isNullOrBlank()) book.copy(userId = currentUid) else book)
+                .copy(updatedAtMillis = maxOf(book.updatedAtMillis, now), isDeleted = false)
             val normalized = normalizeBookTitle(scopedBook.title)
             val existingIndex = userBookList.indexOfFirst {
-                it.id == scopedBook.id ||
-                (scopedBook.driveFileId != null && it.driveFileId == scopedBook.driveFileId) ||
-                normalizeBookTitle(it.title) == normalized
+                !it.isDeleted && (
+                    it.id == scopedBook.id ||
+                    (scopedBook.driveFileId != null && it.driveFileId == scopedBook.driveFileId) ||
+                    normalizeBookTitle(it.title) == normalized
+                )
             }
             if (existingIndex >= 0) {
                 val existing = userBookList[existingIndex]
@@ -400,18 +526,23 @@ object GraphiteRepository {
                     totalChapters = if (scopedBook.totalChapters > 1) scopedBook.totalChapters else existing.totalChapters,
                     coverImagePath = scopedBook.coverImagePath ?: existing.coverImagePath,
                     rootDriveFolderId = scopedBook.rootDriveFolderId ?: existing.rootDriveFolderId,
-                    hasBeenRead = scopedBook.hasBeenRead || existing.hasBeenRead
+                    hasBeenRead = scopedBook.hasBeenRead || existing.hasBeenRead,
+                    updatedAtMillis = now,
+                    isDeleted = false
                 )
                 userBookList[existingIndex] = updated
+                markBookDirtyLocked(currentUid, updated.id)
                 resultingBook = updated
             } else {
                 userBookList.add(0, scopedBook)
+                markBookDirtyLocked(currentUid, scopedBook.id)
                 resultingBook = scopedBook
             }
-            _books.value = userBookList.toList()
+            _books.value = userBookList.filter { !it.isDeleted }
             _stats.update { it.copy(totalBooks = _books.value.size) }
         }
         saveToDisk()
+        triggerSupabaseAutoSync(debounceMs = 500L)
         return resultingBook
     }
 
@@ -489,6 +620,7 @@ object GraphiteRepository {
                 updatedAtMillis = System.currentTimeMillis()
             )
             userList.add(0, finalNote)
+            markNoteDirtyLocked(currentUid, finalNote.id)
             _notebooks.value = userList.filter { !it.isDeleted }
             _stats.update { it.copy(notesCount = _notebooks.value.size) }
         }
@@ -532,6 +664,7 @@ object GraphiteRepository {
 
             val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
             userList.add(0, newNotebook)
+            markNoteDirtyLocked(currentUid, newNotebook.id)
             _notebooks.value = userList.filter { !it.isDeleted }
             _stats.update { it.copy(notesCount = _notebooks.value.size) }
         }
@@ -569,6 +702,7 @@ object GraphiteRepository {
                     password = password,
                     updatedAtMillis = System.currentTimeMillis()
                 )
+                markNoteDirtyLocked(currentUid, id)
                 _notebooks.value = userList.filter { !it.isDeleted }
                 changed = true
             }
@@ -599,15 +733,14 @@ object GraphiteRepository {
                     version = existing.version + 1
                 )
                 userList[index] = updated
+                markNoteDirtyLocked(currentUid, id)
                 _notebooks.value = userList.filter { !it.isDeleted }
                 changed = true
             }
         }
         if (changed) {
             saveToDisk()
-            try {
-                com.graphite.app.GraphiteApplication.instance.supabaseSyncManager.triggerAutoSync(debounceMs = 500L)
-            } catch (_: Throwable) {}
+            triggerSupabaseAutoSync(debounceMs = 500L)
         }
     }
 
@@ -629,6 +762,7 @@ object GraphiteRepository {
                     version = existing.version + 1
                 )
                 userList[index] = updated
+                markNoteDirtyLocked(currentUid, id)
                 _notebooks.value = userList.filter { !it.isDeleted }
                 changed = true
             }
@@ -657,6 +791,7 @@ object GraphiteRepository {
                     version = existing.version + 1
                 )
                 userList[index] = updated
+                markNoteDirtyLocked(currentUid, id)
                 _notebooks.value = userList.filter { !it.isDeleted }
                 changed = true
             }
@@ -684,15 +819,14 @@ object GraphiteRepository {
                     version = existing.version + 1
                 )
                 userList[index] = updated
+                markNoteDirtyLocked(currentUid, id)
                 _notebooks.value = userList.filter { !it.isDeleted }
                 changed = true
             }
         }
         if (changed) {
             saveToDisk()
-            try {
-                com.graphite.app.GraphiteApplication.instance.supabaseSyncManager.triggerAutoSync(debounceMs = 500L)
-            } catch (_: Throwable) {}
+            triggerSupabaseAutoSync(debounceMs = 500L)
         }
     }
 
@@ -747,6 +881,7 @@ object GraphiteRepository {
                 val existing = userList[index]
                 if (existing.pageCount != safeCount) {
                     userList[index] = existing.copy(pageCount = safeCount, updatedAtMillis = now)
+                    markNoteDirtyLocked(currentUid, id)
                     _notebooks.value = userList.filter { !it.isDeleted }
                     changed = true
                 }
@@ -776,6 +911,7 @@ object GraphiteRepository {
                     updatedAtMillis = now,
                     version = existing.version + 1
                 )
+                markNoteDirtyLocked(currentUid, id)
                 _notebooks.value = userList.filter { !it.isDeleted }
                 _stats.update { it.copy(notesCount = _notebooks.value.size) }
                 changed = true
@@ -796,6 +932,7 @@ object GraphiteRepository {
             if (idx != -1) {
                 val existing = userList[idx]
                 userList[idx] = existing.copy(isStarred = !existing.isStarred, updatedAtMillis = System.currentTimeMillis())
+                markNoteDirtyLocked(currentUid, id)
                 _notebooks.value = userList.filter { !it.isDeleted }
                 changed = true
             }
@@ -815,6 +952,7 @@ object GraphiteRepository {
             if (idx != -1) {
                 val existing = userList[idx]
                 userList[idx] = existing.copy(isBookmarked = !existing.isBookmarked, updatedAtMillis = System.currentTimeMillis())
+                markNoteDirtyLocked(currentUid, id)
                 _notebooks.value = userList.filter { !it.isDeleted }
                 changed = true
             }
@@ -835,6 +973,7 @@ object GraphiteRepository {
             if (idx != -1) {
                 val existing = userList[idx]
                 userList[idx] = existing.copy(title = newTitle.trim(), updatedAtMillis = System.currentTimeMillis())
+                markNoteDirtyLocked(currentUid, id)
                 _notebooks.value = userList.filter { !it.isDeleted }
                 changed = true
             }
@@ -854,15 +993,14 @@ object GraphiteRepository {
             if (idx != -1) {
                 val existing = userList[idx]
                 userList[idx] = existing.copy(folderId = targetFolderId, updatedAtMillis = System.currentTimeMillis())
+                markNoteDirtyLocked(currentUid, id)
                 _notebooks.value = userList.filter { !it.isDeleted }
                 changed = true
             }
         }
         if (changed) {
             saveToDisk()
-            try {
-                com.graphite.app.GraphiteApplication.instance.supabaseSyncManager.triggerAutoSync(debounceMs = 300L)
-            } catch (_: Throwable) {}
+            triggerSupabaseAutoSync(debounceMs = 300L)
         }
     }
 
@@ -875,6 +1013,7 @@ object GraphiteRepository {
             if (idx != -1) {
                 val existing = userList[idx]
                 userList[idx] = existing.copy(isDeleted = false, updatedAtMillis = System.currentTimeMillis())
+                markNoteDirtyLocked(currentUid, id)
                 _notebooks.value = userList.filter { !it.isDeleted }
                 _stats.update { it.copy(notesCount = _notebooks.value.size) }
                 changed = true
@@ -939,6 +1078,7 @@ object GraphiteRepository {
             val app = com.graphite.app.GraphiteApplication.instance
             if (app.safeWorkspaceMode) return
             app.supabaseSyncManager.triggerAutoSync(debounceMs = debounceMs)
+            com.graphite.app.core.sync.GraphiteSyncScheduler.scheduleDeltaSync(app, delayMs = debounceMs)
         } catch (_: Throwable) {}
     }
 
@@ -966,6 +1106,67 @@ object GraphiteRepository {
     fun getAllNotesForActiveUser(): List<NotebookItem> = synchronized(repoLock) {
         val currentUid = activeUserId ?: return@synchronized emptyList()
         userNotebooksMap[currentUid]?.toList() ?: emptyList()
+    }
+
+    /**
+     * Returns all local Bookshelf books for the active user (optionally including deleted tombstones) for Supabase sync.
+     */
+    fun getAllBooksForActiveUser(includeDeleted: Boolean = false): List<Book> = synchronized(repoLock) {
+        val currentUid = activeUserId ?: return@synchronized emptyList()
+        val list = userBooksMap[currentUid]?.toList() ?: emptyList()
+        if (includeDeleted) list else list.filter { !it.isDeleted }
+    }
+
+    /**
+     * Deterministic reconciliation of remote Bookshelf books (Last-Write-Wins on updatedAtMillis + tombstones).
+     */
+    fun reconcileRemoteBooks(remoteBooks: List<Book>, targetUserId: String? = null) {
+        val currentUid: String
+        val filesToDelete = mutableListOf<String>()
+        synchronized(repoLock) {
+            currentUid = targetUserId ?: activeUserId ?: return
+            val userBookList = userBooksMap.getOrPut(currentUid) { mutableListOf() }
+            val localMap = userBookList.associateBy { it.id }.toMutableMap()
+
+            for (remote in remoteBooks) {
+                val local = localMap[remote.id]
+                if (remote.isDeleted) {
+                    if (local == null || remote.updatedAtMillis >= local.updatedAtMillis) {
+                        local?.filePath?.let { filesToDelete.add(it) }
+                        localMap[remote.id] = remote.copy(userId = currentUid, filePath = null)
+                    }
+                    continue
+                }
+                if (local == null) {
+                    localMap[remote.id] = remote.copy(userId = currentUid)
+                } else {
+                    val useRemote = remote.updatedAtMillis > local.updatedAtMillis ||
+                        (remote.updatedAtMillis == local.updatedAtMillis && local.filePath == null && remote.filePath != null)
+                    if (useRemote) {
+                        localMap[remote.id] = remote.copy(
+                            userId = currentUid,
+                            filePath = remote.filePath ?: local.filePath,
+                            content = remote.content.ifBlank { local.content },
+                            totalChapters = maxOf(remote.totalChapters, local.totalChapters),
+                            coverImagePath = remote.coverImagePath ?: local.coverImagePath
+                        )
+                    } else if (local.filePath == null && remote.filePath != null) {
+                        localMap[remote.id] = local.copy(filePath = remote.filePath)
+                    }
+                }
+            }
+
+            userBookList.clear()
+            userBookList.addAll(localMap.values)
+            if (currentUid == activeUserId) {
+                _books.value = userBookList.filter { !it.isDeleted }
+                _stats.update { it.copy(totalBooks = _books.value.size) }
+            }
+        }
+        filesToDelete.forEach { path ->
+            try { File(path).takeIf { it.exists() }?.delete() } catch (_: Throwable) {}
+        }
+        saveToDisk()
     }
 
     /**
@@ -1120,12 +1321,11 @@ object GraphiteRepository {
                 updatedAtMillis = now
             )
             userList.add(newFolder)
+            markFoldersDirtyLocked(currentUid)
             _folders.value = userList.filter { !it.isDeleted }
         }
         saveToDisk()
-        try {
-            com.graphite.app.GraphiteApplication.instance.supabaseSyncManager.triggerAutoSync(debounceMs = 500L)
-        } catch (_: Throwable) {}
+        triggerSupabaseAutoSync(debounceMs = 500L)
     }
 
     fun toggleStarFolder(folderId: String) {
@@ -1137,15 +1337,14 @@ object GraphiteRepository {
             if (idx != -1) {
                 val f = userList[idx]
                 userList[idx] = f.copy(isStarred = !f.isStarred, updatedAtMillis = System.currentTimeMillis())
+                markFoldersDirtyLocked(currentUid)
                 _folders.value = userList.filter { !it.isDeleted }
                 changed = true
             }
         }
         if (changed) {
             saveToDisk()
-            try {
-                com.graphite.app.GraphiteApplication.instance.supabaseSyncManager.triggerAutoSync(debounceMs = 500L)
-            } catch (_: Throwable) {}
+            triggerSupabaseAutoSync(debounceMs = 500L)
         }
     }
 
@@ -1268,17 +1467,17 @@ object GraphiteRepository {
             val existingIdx = userList.indexOfFirst { it.folderId == folderId && !it.isDeleted && it.title.trim().equals(existingNoteTitle.trim(), ignoreCase = true) }
             if (existingIdx != -1) {
                 userList[existingIdx] = userList[existingIdx].copy(isDeleted = true, updatedAtMillis = System.currentTimeMillis())
+                markNoteDirtyLocked(currentUid, userList[existingIdx].id)
             }
             val moveIdx = userList.indexOfFirst { it.id == noteToMoveId }
             if (moveIdx != -1) {
                 userList[moveIdx] = userList[moveIdx].copy(folderId = folderId, updatedAtMillis = System.currentTimeMillis())
+                markNoteDirtyLocked(currentUid, noteToMoveId)
             }
             _notebooks.value = userList.filter { !it.isDeleted }
         }
         saveToDisk()
-        try {
-            com.graphite.app.GraphiteApplication.instance.supabaseSyncManager.triggerAutoSync(debounceMs = 300L)
-        } catch (_: Throwable) {}
+        triggerSupabaseAutoSync(debounceMs = 300L)
     }
 
     fun moveAndRenameNoteToFolder(folderId: String, noteToMoveId: String, newTitle: String) {
@@ -1288,13 +1487,12 @@ object GraphiteRepository {
             val moveIdx = userList.indexOfFirst { it.id == noteToMoveId }
             if (moveIdx != -1) {
                 userList[moveIdx] = userList[moveIdx].copy(folderId = folderId, title = newTitle, updatedAtMillis = System.currentTimeMillis())
+                markNoteDirtyLocked(currentUid, noteToMoveId)
             }
             _notebooks.value = userList.filter { !it.isDeleted }
         }
         saveToDisk()
-        try {
-            com.graphite.app.GraphiteApplication.instance.supabaseSyncManager.triggerAutoSync(debounceMs = 300L)
-        } catch (_: Throwable) {}
+        triggerSupabaseAutoSync(debounceMs = 300L)
     }
 
     fun updateFolder(folderId: String, newName: String? = null, newColorHex: Long? = null, newParentId: String? = null) {
@@ -1312,15 +1510,14 @@ object GraphiteRepository {
                     parentId = resolvedParent,
                     updatedAtMillis = System.currentTimeMillis()
                 )
+                markFoldersDirtyLocked(currentUid)
                 _folders.value = userList.filter { !it.isDeleted }
                 changed = true
             }
         }
         if (changed) {
             saveToDisk()
-            try {
-                com.graphite.app.GraphiteApplication.instance.supabaseSyncManager.triggerAutoSync(debounceMs = 500L)
-            } catch (_: Throwable) {}
+            triggerSupabaseAutoSync(debounceMs = 500L)
         }
     }
 
@@ -1328,36 +1525,48 @@ object GraphiteRepository {
         var folderModified = false
         synchronized(repoLock) {
             val currentUid = activeUserId ?: "default"
+            val folderList = userFoldersMap.getOrPut(currentUid) { mutableListOf() }
+            val now = System.currentTimeMillis()
+            // Recursively collect the folder and all nested subfolders
+            val toDeleteIds = mutableSetOf(folderId)
+            var expanded = true
+            while (expanded) {
+                expanded = false
+                for (f in folderList) {
+                    if (!f.isDeleted && f.parentId != null && f.parentId in toDeleteIds && toDeleteIds.add(f.id)) {
+                        expanded = true
+                    }
+                }
+            }
+            for (i in folderList.indices) {
+                val f = folderList[i]
+                if (f.id in toDeleteIds && !f.isDeleted) {
+                    folderList[i] = f.copy(isDeleted = true, updatedAtMillis = now)
+                    folderModified = true
+                }
+            }
+            if (folderModified) {
+                markFoldersDirtyLocked(currentUid)
+                _folders.value = folderList.filter { !it.isDeleted }
+            }
+
             val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
             var modified = false
-            val now = System.currentTimeMillis()
             for (i in userList.indices) {
                 val note = userList[i]
-                if (note.folderId == folderId) {
+                if (note.folderId in toDeleteIds) {
                     userList[i] = note.copy(folderId = "unfiled", updatedAtMillis = now)
+                    markNoteDirtyLocked(currentUid, note.id)
                     modified = true
                 }
             }
             if (modified) {
                 _notebooks.value = userList.filter { !it.isDeleted }
             }
-            val folderList = userFoldersMap.getOrPut(currentUid) { mutableListOf() }
-            for (i in folderList.indices) {
-                val f = folderList[i]
-                if (f.id == folderId || f.parentId == folderId) {
-                    folderList[i] = f.copy(isDeleted = true, updatedAtMillis = now)
-                    folderModified = true
-                }
-            }
-            if (folderModified) {
-                _folders.value = folderList.filter { !it.isDeleted }
-            }
         }
         if (folderModified) {
             saveToDisk()
-            try {
-                com.graphite.app.GraphiteApplication.instance.supabaseSyncManager.triggerAutoSync(debounceMs = 500L)
-            } catch (_: Throwable) {}
+            triggerSupabaseAutoSync(debounceMs = 500L)
         }
     }
 
@@ -1371,6 +1580,7 @@ object GraphiteRepository {
                 val note = userList[i]
                 if (note.id in notebookIds) {
                     userList[i] = note.copy(folderId = folderId, updatedAtMillis = now)
+                    markNoteDirtyLocked(currentUid, note.id)
                     modified = true
                 }
             }
@@ -1380,9 +1590,7 @@ object GraphiteRepository {
         }
         if (modified) {
             saveToDisk()
-            try {
-                com.graphite.app.GraphiteApplication.instance.supabaseSyncManager.triggerAutoSync(debounceMs = 500L)
-            } catch (_: Throwable) {}
+            triggerSupabaseAutoSync(debounceMs = 500L)
         }
     }
 
@@ -1400,6 +1608,7 @@ object GraphiteRepository {
                     hasRecordings = true,
                     updatedAtMillis = System.currentTimeMillis()
                 )
+                markNoteDirtyLocked(currentUid, notebookId)
                 _notebooks.value = userList.filter { !it.isDeleted }
                 changed = true
             }
@@ -1428,6 +1637,7 @@ object GraphiteRepository {
                         voiceNotes = updatedClips,
                         updatedAtMillis = System.currentTimeMillis()
                     )
+                    markNoteDirtyLocked(currentUid, notebookId)
                     _notebooks.value = userList.filter { !it.isDeleted }
                     changed = true
                 }
@@ -1520,10 +1730,11 @@ object GraphiteRepository {
         val didModify = cleaned.size != currentList.size || cleaned != currentList
         if (didModify) {
             activeUserId?.let { uid ->
-                userBooksMap[uid] = cleaned.toMutableList()
+                val tombstones = (userBooksMap[uid] ?: emptyList()).filter { it.isDeleted }
+                userBooksMap[uid] = (cleaned + tombstones).toMutableList()
             }
-            _books.value = cleaned
-            _stats.update { it.copy(totalBooks = cleaned.size) }
+            _books.value = cleaned.filter { !it.isDeleted }
+            _stats.update { it.copy(totalBooks = _books.value.size) }
         }
         return didModify
     }
@@ -1718,6 +1929,40 @@ object GraphiteRepository {
             android.util.Log.e("GraphiteRepository", "Failed to load folders storage", t)
         }
 
+        // 4. Dirty sync markers
+        val loadedDirtyNotes = mutableMapOf<String, MutableSet<String>>()
+        val loadedDirtyBooks = mutableMapOf<String, MutableSet<String>>()
+        val loadedDirtyFolders = mutableMapOf<String, Boolean>()
+        try {
+            val dirtyFile = File(context.filesDir, "graphite_sync_dirty.json")
+            readStorageWithBackup(dirtyFile) { rawText ->
+                if (rawText.startsWith("{")) {
+                    val obj = JSONObject(rawText)
+                    obj.optJSONObject("notes")?.let { notesObj ->
+                        for (uid in notesObj.keys()) {
+                            val arr = notesObj.getJSONArray(uid)
+                            val set = mutableSetOf<String>()
+                            for (i in 0 until arr.length()) set.add(arr.getString(i))
+                            loadedDirtyNotes[uid] = set
+                        }
+                    }
+                    obj.optJSONObject("books")?.let { booksObj ->
+                        for (uid in booksObj.keys()) {
+                            val arr = booksObj.getJSONArray(uid)
+                            val set = mutableSetOf<String>()
+                            for (i in 0 until arr.length()) set.add(arr.getString(i))
+                            loadedDirtyBooks[uid] = set
+                        }
+                    }
+                    obj.optJSONObject("folders")?.let { fldObj ->
+                        for (uid in fldObj.keys()) {
+                            loadedDirtyFolders[uid] = fldObj.optBoolean(uid, false)
+                        }
+                    }
+                }
+            }
+        } catch (_: Throwable) {}
+
         val shouldPersistCleaned = synchronized(repoLock) {
             for ((uid, notes) in loadedNotes) {
                 val existing = userNotebooksMap.getOrPut(uid) { mutableListOf() }
@@ -1740,6 +1985,15 @@ object GraphiteRepository {
                     if (existingIds.add(f.id)) existing.add(f)
                 }
             }
+            for ((uid, set) in loadedDirtyNotes) {
+                dirtyNoteIdsMap.getOrPut(uid) { mutableSetOf() }.addAll(set)
+            }
+            for ((uid, set) in loadedDirtyBooks) {
+                dirtyBookIdsMap.getOrPut(uid) { mutableSetOf() }.addAll(set)
+            }
+            for ((uid, flag) in loadedDirtyFolders) {
+                if (flag) dirtyFoldersFlagMap[uid] = true
+            }
 
             val currentUid = activeUserId
             if (currentUid == null) {
@@ -1750,7 +2004,7 @@ object GraphiteRepository {
                 false
             } else {
                 _notebooks.value = (userNotebooksMap[currentUid] ?: emptyList()).filter { !it.isDeleted }
-                _books.value = userBooksMap[currentUid] ?: emptyList()
+                _books.value = (userBooksMap[currentUid] ?: emptyList()).filter { !it.isDeleted }
                 _folders.value = (userFoldersMap[currentUid] ?: emptyList()).filter { !it.isDeleted }
                 _stats.update {
                     it.copy(
@@ -1772,15 +2026,21 @@ object GraphiteRepository {
         val notesSnap: Map<String, List<NotebookItem>>
         val booksSnap: Map<String, List<Book>>
         val foldersSnap: Map<String, List<FolderItem>>
+        val dirtyNotesSnap: Map<String, Set<String>>
+        val dirtyBooksSnap: Map<String, Set<String>>
+        val dirtyFoldersSnap: Map<String, Boolean>
         synchronized(repoLock) {
             notesSnap = userNotebooksMap.mapValues { it.value.toList() }
             booksSnap = userBooksMap.mapValues { it.value.toList() }
             foldersSnap = userFoldersMap.mapValues { it.value.toList() }
+            dirtyNotesSnap = dirtyNoteIdsMap.mapValues { it.value.toSet() }
+            dirtyBooksSnap = dirtyBookIdsMap.mapValues { it.value.toSet() }
+            dirtyFoldersSnap = dirtyFoldersFlagMap.toMap()
         }
 
         storageScope.launch {
             if (gen < saveGeneration.get()) return@launch
-            persistSnapshotsAtomic(context, notesSnap, booksSnap, foldersSnap)
+            persistSnapshotsAtomic(context, notesSnap, booksSnap, foldersSnap, dirtyNotesSnap, dirtyBooksSnap, dirtyFoldersSnap)
         }
     }
 
@@ -1788,7 +2048,10 @@ object GraphiteRepository {
         context: Context,
         notesSnap: Map<String, List<NotebookItem>>,
         booksSnap: Map<String, List<Book>>,
-        foldersSnap: Map<String, List<FolderItem>>
+        foldersSnap: Map<String, List<FolderItem>>,
+        dirtyNotesSnap: Map<String, Set<String>> = emptyMap(),
+        dirtyBooksSnap: Map<String, Set<String>> = emptyMap(),
+        dirtyFoldersSnap: Map<String, Boolean> = emptyMap()
     ) {
         try {
             val notesFile = File(context.filesDir, "graphite_notes_storage.json")
@@ -1823,6 +2086,26 @@ object GraphiteRepository {
                 foldersRootObj.put(uid, arr)
             }
             writeTextAtomic(foldersFile, foldersRootObj.toString())
+
+            val dirtyFile = File(context.filesDir, "graphite_sync_dirty.json")
+            val dirtyObj = JSONObject().apply {
+                put("notes", JSONObject().apply {
+                    for ((uid, set) in dirtyNotesSnap) {
+                        if (set.isNotEmpty()) put(uid, JSONArray(set.toList()))
+                    }
+                })
+                put("books", JSONObject().apply {
+                    for ((uid, set) in dirtyBooksSnap) {
+                        if (set.isNotEmpty()) put(uid, JSONArray(set.toList()))
+                    }
+                })
+                put("folders", JSONObject().apply {
+                    for ((uid, flag) in dirtyFoldersSnap) {
+                        if (flag) put(uid, true)
+                    }
+                })
+            }
+            writeTextAtomic(dirtyFile, dirtyObj.toString())
         } catch (t: Throwable) {
             android.util.Log.e("GraphiteRepository", "Failed to save storage to disk", t)
         }
@@ -2109,6 +2392,8 @@ object GraphiteRepository {
             book.coverImagePath?.let { put("coverImagePath", it) }
             book.rootDriveFolderId?.let { put("rootDriveFolderId", it) }
             put("hasBeenRead", book.hasBeenRead)
+            put("updatedAtMillis", book.updatedAtMillis)
+            put("isDeleted", book.isDeleted)
         }
     }
 
@@ -2133,7 +2418,9 @@ object GraphiteRepository {
             driveFolderName = if (json.has("driveFolderName") && !json.isNull("driveFolderName")) json.getString("driveFolderName") else null,
             coverImagePath = if (json.has("coverImagePath") && !json.isNull("coverImagePath")) json.getString("coverImagePath") else null,
             rootDriveFolderId = if (json.has("rootDriveFolderId") && !json.isNull("rootDriveFolderId")) json.getString("rootDriveFolderId") else null,
-            hasBeenRead = if (json.has("hasBeenRead")) json.optBoolean("hasBeenRead", false) else (json.optInt("progressPercent", 0) > 0)
+            hasBeenRead = if (json.has("hasBeenRead")) json.optBoolean("hasBeenRead", false) else (json.optInt("progressPercent", 0) > 0),
+            updatedAtMillis = json.optLong("updatedAtMillis", json.optLong("lastReadTimeMillis", 0L)),
+            isDeleted = json.optBoolean("isDeleted", false)
         )
     }
 }

@@ -611,4 +611,152 @@ class SupabaseCrossDeviceSyncTest {
         assertTrue(resultASync2.isSuccess)
         assertEquals("Note must never resurrect on Device A", 0, GraphiteRepository.notebooks.value.size)
     }
+
+    @Test
+    fun testDeltaSyncOnlyUploadsDirtyNotesAndSkipsUntouchedFolders() = runBlocking {
+        val userId = "delta_user"
+        GraphiteRepository.setActiveUser(userId)
+
+        var postCalls = 0
+        var lastFetchedQuery: String? = null
+        val trackingClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val request = chain.request()
+                val method = request.method
+                val url = request.url.toString()
+                when (method) {
+                    "GET" -> {
+                        lastFetchedQuery = url
+                        val gtRaw = request.url.queryParameter("updated_at_millis")?.removePrefix("gt.")?.toLongOrNull() ?: 0L
+                        val rows = cloudTable.values.filter { it.userId == userId && it.updatedAtMillis > gtRaw }
+                        val jsonStr = Json.encodeToString(
+                            kotlinx.serialization.builtins.ListSerializer(SupabaseNotebookDto.serializer()),
+                            rows
+                        )
+                        Response.Builder()
+                            .request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                            .body(jsonStr.toResponseBody("application/json".toMediaType()))
+                            .build()
+                    }
+                    "POST" -> {
+                        postCalls++
+                        val reqBody = request.body?.let { b ->
+                            val buf = okio.Buffer()
+                            b.writeTo(buf)
+                            buf.readUtf8()
+                        } ?: "[]"
+                        val items = Json.decodeFromString(
+                            kotlinx.serialization.builtins.ListSerializer(SupabaseNotebookDto.serializer()),
+                            reqBody
+                        )
+                        for (item in items) cloudTable[item.id] = item
+                        Response.Builder()
+                            .request(request).protocol(Protocol.HTTP_1_1).code(201).message("Created")
+                            .body("[{}]".toResponseBody("application/json".toMediaType()))
+                            .build()
+                    }
+                    else -> Response.Builder()
+                        .request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                        .body("[]".toResponseBody("application/json".toMediaType()))
+                        .build()
+                }
+            }.build()
+
+        val secureStorage = InMemorySecureStorage()
+        val authManager = SupabaseAuthManager(secureStorage = secureStorage, ioDispatcher = Dispatchers.Unconfined)
+        authManager.setSession(SupabaseSession(accessToken = "tok", user = SupabaseUser(id = userId)))
+        val repo = SupabaseNotesRepository(authManager = authManager, httpClient = trackingClient, ioDispatcher = Dispatchers.Unconfined)
+        val syncManager = SupabaseSyncManager(authManager, repo, GraphiteRepository, Dispatchers.Unconfined)
+
+        GraphiteRepository.addFolder("Physics", colorHex = 0xFF00BCD4L)
+        val note1 = GraphiteRepository.createNotebook("Kinematics")
+        val note2 = GraphiteRepository.createNotebook("Optics")
+
+        // First sync uploads baseline notes + folders registry
+        assertTrue(syncManager.syncNotes().isSuccess)
+        assertTrue(postCalls >= 1)
+        assertFalse("After sync completes, dirty flags must be cleared", GraphiteRepository.hasPendingDirtyChanges(userId))
+
+        // Immediate second sync with no changes: uses watermark filter & makes ZERO POST calls
+        postCalls = 0
+        assertTrue(syncManager.syncNotes().isSuccess)
+        assertEquals("Untouched workspace must perform zero POST uploads", 0, postCalls)
+        assertTrue("Subsequent GET must include updated_at_millis=gt.", lastFetchedQuery?.contains("updated_at_millis=gt.") == true)
+
+        // Modify ONLY note2; folders & note1 stay clean -> only 1 POST chunk (for note2 only, NOT note1 or folders)
+        val uploadedIds = mutableListOf<String>()
+        val interceptingClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val request = chain.request()
+                if (request.method == "POST") {
+                    val buf = okio.Buffer()
+                    request.body?.writeTo(buf)
+                    val items = Json.decodeFromString(
+                        kotlinx.serialization.builtins.ListSerializer(SupabaseNotebookDto.serializer()),
+                        buf.readUtf8()
+                    )
+                    items.forEach { uploadedIds.add(it.id) }
+                }
+                trackingClient.interceptors.first().intercept(chain)
+            }.build()
+        val syncManagerDelta = SupabaseSyncManager(
+            authManager,
+            SupabaseNotesRepository(authManager, interceptingClient, Dispatchers.Unconfined),
+            GraphiteRepository,
+            Dispatchers.Unconfined
+        )
+
+        Thread.sleep(5L)
+        GraphiteRepository.renameNotebook(note2.id, "Wave Optics")
+        assertTrue(syncManagerDelta.syncNotes().isSuccess)
+        assertTrue("Dirty note2 must be uploaded", uploadedIds.contains(note2.id))
+        assertFalse("Untouched note1 must NOT be re-uploaded", uploadedIds.contains(note1.id))
+        assertFalse("Untouched folders registry must NOT be re-uploaded", uploadedIds.any { it.contains("folders") })
+    }
+
+    @Test
+    fun testBookshelfSyncsBooksProgressAndDeletionsAcrossDevices() = runBlocking {
+        val userId = "bookshelf_sync_user"
+        GraphiteRepository.setActiveUser(userId)
+
+        val addedBook = GraphiteRepository.addBook(
+            com.graphite.app.data.model.Book(
+                id = "book_dsa_1",
+                title = "Data Structures in Kotlin",
+                author = "Ayush",
+                totalChapters = 12,
+                mimeType = "application/pdf"
+            )
+        )
+        GraphiteRepository.updateBookProgress(addedBook.id, 68)
+        GraphiteRepository.toggleBookmarkBook(addedBook.id)
+
+        val syncA = createSyncManagerForUser(userId)
+        assertTrue("Device A Bookshelf sync must succeed", syncA.syncNotes().isSuccess)
+
+        // Device B starts empty & syncs
+        GraphiteRepository.clearAllDataForTesting()
+        GraphiteRepository.setActiveUser(userId)
+        assertEquals(0, GraphiteRepository.books.value.size)
+
+        val syncB = createSyncManagerForUser(userId)
+        assertTrue("Device B Bookshelf sync must succeed", syncB.syncNotes().isSuccess)
+
+        val syncedBooks = GraphiteRepository.books.value
+        assertEquals("Device B must receive synced book", 1, syncedBooks.size)
+        val bBook = syncedBooks.first()
+        assertEquals("Data Structures in Kotlin", bBook.title)
+        assertEquals(68, bBook.progressPercent)
+        assertTrue(bBook.isBookmarked)
+        assertTrue(bBook.hasBeenRead)
+
+        // Device B deletes book -> tombstone propagates back to Device A
+        Thread.sleep(5L)
+        GraphiteRepository.deleteBook(bBook.id)
+        assertEquals(0, GraphiteRepository.books.value.size)
+        assertTrue(syncB.syncNotes().isSuccess)
+
+        assertTrue(syncA.syncNotes().isSuccess)
+        assertEquals("Deleted book tombstone must remove book on Device A", 0, GraphiteRepository.books.value.size)
+    }
 }
