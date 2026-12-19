@@ -1,8 +1,8 @@
 {
-  "versionCode": 130,
+  "versionCode": 132,
   "versionName": "1.0.0",
-  "commitSha": "f73ad79",
-  "commitMessage": "Implement incremental Supabase delta sync, Bookshelf sync, WorkManager background sync, and graphite.sh web experience",
-  "buildDate": "2026-12-19 10:00 UTC",
+  "commitSha": "1315472",
+  "commitMessage": "Rebuild Graphite Web (graphite.sh landing + OneNote-style /app studio)",
+  "buildDate": "2026-12-19 10:48 UTC",
   "downloadUrl": "https://github.com/ayushmanchakraborty254-create/Graphite/releases/download/latest/Graphite-v1.0.0.apk"
 }
