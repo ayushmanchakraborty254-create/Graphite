@@ -443,6 +443,52 @@ class FileImportManagerTest {
         assertEquals("DSA_Assignment", notebook.title)
         assertEquals("dsa_subfolder_practical", notebook.folderId)
     }
+
+    @Test
+    fun testDuplicatePromptAndSaveAgainCopySuffix() = runBlocking {
+        val importManager = FileImportManager(
+            graphiteRepository = GraphiteRepository,
+            ioDispatcher = Dispatchers.Unconfined
+        )
+        val mockContext = Application()
+        val pdfBytes = "%PDF-1.4 sample content %%EOF".toByteArray(Charsets.ISO_8859_1)
+
+        val first = importManager.importFromBytes(
+            context = mockContext,
+            displayName = "PhysicsCh1.pdf",
+            mimeType = "application/pdf",
+            bytes = pdfBytes,
+            target = ImportDestination.NOTES,
+            folderId = "unfiled",
+            duplicatePolicy = DuplicateImportPolicy.PROMPT
+        )
+        assertTrue(first is ImportResult.SuccessNotebook)
+
+        val prompted = importManager.importFromBytes(
+            context = mockContext,
+            displayName = "PhysicsCh1.pdf",
+            mimeType = "application/pdf",
+            bytes = pdfBytes,
+            target = ImportDestination.NOTES,
+            folderId = "unfiled",
+            duplicatePolicy = DuplicateImportPolicy.PROMPT
+        )
+        assertTrue("PROMPT should detect duplicate", prompted is ImportResult.DuplicateFound)
+        val dupInfo = prompted as ImportResult.DuplicateFound
+        assertEquals("PhysicsCh1(1)", dupInfo.suggestedCopyTitle)
+
+        val savedCopy = importManager.importFromBytes(
+            context = mockContext,
+            displayName = "PhysicsCh1.pdf",
+            mimeType = "application/pdf",
+            bytes = pdfBytes,
+            target = ImportDestination.NOTES,
+            folderId = "unfiled",
+            duplicatePolicy = DuplicateImportPolicy.SAVE_COPY
+        )
+        assertTrue("SAVE_COPY should save copy with (1)", savedCopy is ImportResult.SuccessNotebook)
+        assertEquals("PhysicsCh1(1)", (savedCopy as ImportResult.SuccessNotebook).notebook.title)
+    }
 }
 
 

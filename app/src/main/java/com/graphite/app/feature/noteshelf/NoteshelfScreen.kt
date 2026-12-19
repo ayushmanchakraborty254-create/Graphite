@@ -118,6 +118,7 @@ fun NoteshelfScreen(
     var importStatusMessage by remember { mutableStateOf<String?>(null) }
     var isImportingFile by remember { mutableStateOf(false) }
     var importProgressText by remember { mutableStateOf("Reading and validating document from tablet storage...") }
+    var pendingDuplicateImport by remember { mutableStateOf<Triple<android.net.Uri, String, ImportResult.DuplicateFound>?>(null) }
 
     val configuration = LocalConfiguration.current
     val isTablet = configuration.screenWidthDp >= 600
@@ -237,6 +238,7 @@ fun NoteshelfScreen(
     var selectedNotebookIds by remember { mutableStateOf(setOf<String>()) }
     var selectedFolderIds by remember { mutableStateOf(setOf<String>()) }
     var notesToDelete by remember { mutableStateOf<List<NotebookItem>?>(null) }
+    var pendingFoldersToDelete by remember { mutableStateOf<List<String>>(emptyList()) }
     var isDeletingNotesCloud by remember { mutableStateOf(false) }
 
     val isSelectionMode = selectedNotebookIds.isNotEmpty() || selectedFolderIds.isNotEmpty()
@@ -278,12 +280,20 @@ fun NoteshelfScreen(
                 val currentFolderId = folders.find { it.id == selectedCategory }?.id ?: "unfiled"
                 if (uris.size == 1) {
                     importProgressText = "Reading and validating document from tablet storage..."
-                    val result = fileImportManager.importToNotes(context, uris[0], folderId = currentFolderId)
+                    val result = fileImportManager.importToNotes(
+                        context = context,
+                        uri = uris[0],
+                        folderId = currentFolderId,
+                        duplicatePolicy = com.graphite.app.core.importer.DuplicateImportPolicy.PROMPT
+                    )
                     isImportingFile = false
                     when (result) {
                         is ImportResult.SuccessNotebook -> {
                             importStatusMessage = result.message
                             onOpenNotebook(result.notebook.id)
+                        }
+                        is ImportResult.DuplicateFound -> {
+                            pendingDuplicateImport = Triple(uris[0], currentFolderId, result)
                         }
                         is ImportResult.SuccessBook -> {
                             importStatusMessage = "Imported \"${result.book.title}\""
@@ -299,8 +309,16 @@ fun NoteshelfScreen(
                     for ((index, uri) in uris.withIndex()) {
                         importProgressText = "Importing document ${index + 1} of $total..."
                         try {
-                            when (fileImportManager.importToNotes(context, uri, folderId = currentFolderId)) {
+                            when (fileImportManager.importToNotes(
+                                context,
+                                uri,
+                                folderId = currentFolderId,
+                                duplicatePolicy = com.graphite.app.core.importer.DuplicateImportPolicy.SAVE_COPY
+                            )) {
                                 is ImportResult.SuccessNotebook, is ImportResult.SuccessBook -> {
+                                    successCount++
+                                }
+                                is ImportResult.DuplicateFound -> {
                                     successCount++
                                 }
                                 is ImportResult.Error -> {
@@ -331,12 +349,20 @@ fun NoteshelfScreen(
                 val currentFolderId = folders.find { it.id == selectedCategory }?.id ?: "unfiled"
                 if (uris.size == 1) {
                     importProgressText = "Reading image note..."
-                    val result = fileImportManager.importToNotes(context, uris[0], folderId = currentFolderId)
+                    val result = fileImportManager.importToNotes(
+                        context = context,
+                        uri = uris[0],
+                        folderId = currentFolderId,
+                        duplicatePolicy = com.graphite.app.core.importer.DuplicateImportPolicy.PROMPT
+                    )
                     isImportingFile = false
                     when (result) {
                         is ImportResult.SuccessNotebook -> {
                             importStatusMessage = result.message
                             onOpenNotebook(result.notebook.id)
+                        }
+                        is ImportResult.DuplicateFound -> {
+                            pendingDuplicateImport = Triple(uris[0], currentFolderId, result)
                         }
                         is ImportResult.SuccessBook -> {
                             importStatusMessage = "Imported \"${result.book.title}\""
@@ -352,8 +378,16 @@ fun NoteshelfScreen(
                     for ((index, uri) in uris.withIndex()) {
                         importProgressText = "Importing image ${index + 1} of $total..."
                         try {
-                            when (fileImportManager.importToNotes(context, uri, folderId = currentFolderId)) {
+                            when (fileImportManager.importToNotes(
+                                context,
+                                uri,
+                                folderId = currentFolderId,
+                                duplicatePolicy = com.graphite.app.core.importer.DuplicateImportPolicy.SAVE_COPY
+                            )) {
                                 is ImportResult.SuccessNotebook, is ImportResult.SuccessBook -> {
+                                    successCount++
+                                }
+                                is ImportResult.DuplicateFound -> {
                                     successCount++
                                 }
                                 is ImportResult.Error -> {
@@ -373,6 +407,44 @@ fun NoteshelfScreen(
                 }
             }
         }
+    }
+
+    val activeDup = pendingDuplicateImport
+    if (activeDup != null) {
+        val (dupUri, dupFolderId, dupInfo) = activeDup
+        com.graphite.app.core.importer.DuplicateFileWarningDialog(
+            duplicate = dupInfo,
+            isProcessing = isImportingFile,
+            onSaveAgain = {
+                isImportingFile = true
+                scope.launch {
+                    val res = fileImportManager.importToNotes(
+                        context = context,
+                        uri = dupUri,
+                        folderId = dupFolderId,
+                        duplicatePolicy = com.graphite.app.core.importer.DuplicateImportPolicy.SAVE_COPY
+                    )
+                    isImportingFile = false
+                    pendingDuplicateImport = null
+                    when (res) {
+                        is ImportResult.SuccessNotebook -> {
+                            importStatusMessage = res.message
+                            onOpenNotebook(res.notebook.id)
+                        }
+                        is ImportResult.Error -> importStatusMessage = res.message
+                        else -> {}
+                    }
+                }
+            },
+            onOpenExisting = {
+                val existingId = dupInfo.existingId
+                pendingDuplicateImport = null
+                onOpenNotebook(existingId)
+            },
+            onCancel = {
+                pendingDuplicateImport = null
+            }
+        )
     }
 
     val driveAuthLauncher = rememberLauncherForActivityResult(
@@ -513,7 +585,7 @@ fun NoteshelfScreen(
                     )
                     if (res == SnackbarResult.ActionPerformed) {
                         prevParents.forEach { (fId, pId) ->
-                            GraphiteRepository.updateFolder(folderId = fId, newParentId = pId)
+                            GraphiteRepository.updateFolder(folderId = fId, newParentId = pId ?: "__ROOT__")
                         }
                         Toast.makeText(context, "Movement undone", Toast.LENGTH_SHORT).show()
                     }
@@ -538,7 +610,7 @@ fun NoteshelfScreen(
             if (validToMove.isNotEmpty()) {
                 val prevParents = validToMove.associateWith { fId -> folders.find { it.id == fId }?.parentId }
                 validToMove.forEach { fId ->
-                    GraphiteRepository.updateFolder(folderId = fId, newParentId = null)
+                    GraphiteRepository.updateFolder(folderId = fId, newParentId = "__ROOT__")
                 }
                 val msg = if (validToMove.size == 1) "Moved \"${f.name}\" to All Notes"
                           else "Moved ${validToMove.size} folders to All Notes"
@@ -552,7 +624,7 @@ fun NoteshelfScreen(
                     )
                     if (res == SnackbarResult.ActionPerformed) {
                         prevParents.forEach { (fId, pId) ->
-                            GraphiteRepository.updateFolder(folderId = fId, newParentId = pId)
+                            GraphiteRepository.updateFolder(folderId = fId, newParentId = pId ?: "__ROOT__")
                         }
                         Toast.makeText(context, "Movement undone", Toast.LENGTH_SHORT).show()
                     }
@@ -638,6 +710,13 @@ fun NoteshelfScreen(
 
     val activeFolder = folders.find { it.id == selectedCategory }
     val isInsideFolder = activeFolder != null
+
+    LaunchedEffect(selectedCategory, isListView, sidebarVisible) {
+        folderBoundsMap.clear()
+        if (!isInsideFolder) {
+            backToParentBounds = null
+        }
+    }
     val subfoldersInsideCurrentFolder = if (isInsideFolder && activeFolder != null) {
         folders.filter { it.parentId == activeFolder.id }
     } else emptyList()
@@ -689,7 +768,9 @@ fun NoteshelfScreen(
                 if (now - lastBackPressTime < 2000L) {
                     // Double clicked within 2s -> Trigger session sync & exit
                     try {
-                        com.graphite.app.GraphiteApplication.instance.supabaseSyncManager.triggerAutoSync(debounceMs = 0L)
+                        if (!com.graphite.app.GraphiteApplication.instance.safeWorkspaceMode) {
+                            com.graphite.app.GraphiteApplication.instance.supabaseSyncManager.triggerAutoSync(debounceMs = 0L)
+                        }
                     } catch (_: Exception) {}
                     (context as? android.app.Activity)?.finish()
                 } else {
@@ -1134,16 +1215,16 @@ fun NoteshelfScreen(
 
                         IconButton(
                             onClick = {
-                                if (selectedFolderIds.isNotEmpty()) {
-                                    selectedFolderIds.forEach { GraphiteRepository.deleteFolder(it) }
-                                }
                                 val toDelete = allNotesWithDeleted.filter { it.id in selectedNotebookIds }
                                 if (toDelete.isNotEmpty()) {
+                                    pendingFoldersToDelete = selectedFolderIds.toList()
                                     notesToDelete = toDelete
                                 } else if (selectedFolderIds.isNotEmpty()) {
-                                    Toast.makeText(context, "Deleted ${selectedFolderIds.size} folders", Toast.LENGTH_SHORT).show()
+                                    val count = selectedFolderIds.size
+                                    selectedFolderIds.forEach { GraphiteRepository.deleteFolder(it) }
+                                    selectedFolderIds = emptySet()
+                                    Toast.makeText(context, "Deleted $count folders", Toast.LENGTH_SHORT).show()
                                 }
-                                selectedFolderIds = emptySet()
                             }
                         ) {
                             Icon(
@@ -1790,9 +1871,13 @@ fun NoteshelfScreen(
                                     noteCount = noteCount,
                                     isHoveredForDrop = (hoveredFolderId == folder.id),
                                     onClick = {
-                                        selectedCategory = folder.id
-                                        selectedNotebookIds = emptySet()
-                                        selectedFolderIds = emptySet()
+                                        if (isSelectionMode) {
+                                            toggleFolderSelection(folder.id)
+                                        } else {
+                                            selectedCategory = folder.id
+                                            selectedNotebookIds = emptySet()
+                                            selectedFolderIds = emptySet()
+                                        }
                                     },
                                     onLongClick = { toggleFolderSelection(folder.id) },
                                     onUploadFolder = { handleUploadWholeFolder(folder) },
@@ -1836,12 +1921,12 @@ fun NoteshelfScreen(
                                 onDrag = { dragAmount ->
                                     dragTouchPositionInRoot += dragAmount
                                     totalDragDistance += dragAmount.getDistance()
-                                    val hoveredOnAllNotes = (allNotesBounds?.contains(dragTouchPositionInRoot) == true) ||
-                                        (backToParentBounds?.contains(dragTouchPositionInRoot) == true)
-                                    isHoveredOnAllNotes = hoveredOnAllNotes
-                                    if (!hoveredOnAllNotes) {
-                                        hoveredFolderId = folderBoundsMap.entries.firstOrNull { (_, rect) ->
-                                            rect.contains(dragTouchPositionInRoot)
+                                    val hoveredOnBackParent = backToParentBounds?.contains(dragTouchPositionInRoot) == true
+                                    val hoveredOnAllNotes = allNotesBounds?.contains(dragTouchPositionInRoot) == true
+                                    isHoveredOnAllNotes = hoveredOnAllNotes || hoveredOnBackParent
+                                    if (!isHoveredOnAllNotes) {
+                                        hoveredFolderId = folderBoundsMap.entries.firstOrNull { (fId, rect) ->
+                                            fId != activeFolder?.id && !rect.isEmpty && rect.contains(dragTouchPositionInRoot)
                                         }?.key
                                     } else {
                                         hoveredFolderId = null
@@ -1849,7 +1934,11 @@ fun NoteshelfScreen(
                                 },
                                 onDragEnd = {
                                     if (totalDragDistance >= 40f) {
-                                        if (isHoveredOnAllNotes) {
+                                        val droppedOnBackParent = backToParentBounds?.contains(dragTouchPositionInRoot) == true
+                                        val parentTargetId = if (droppedOnBackParent) activeFolder?.parentId else null
+                                        if (parentTargetId != null) {
+                                            handleDropOnFolder(parentTargetId)
+                                        } else if (isHoveredOnAllNotes) {
                                             handleDropOnAllNotes()
                                         } else if (hoveredFolderId != null && draggedNotebook != null) {
                                             handleDropOnFolder(hoveredFolderId!!)
@@ -1935,13 +2024,15 @@ fun NoteshelfScreen(
                                     onDrag = { dragAmount ->
                                         dragTouchPositionInRoot += dragAmount
                                         totalDragDistance += dragAmount.getDistance()
-                                        val hoveredOnAllNotes = (allNotesBounds?.contains(dragTouchPositionInRoot) == true) ||
-                                            (backToParentBounds?.contains(dragTouchPositionInRoot) == true)
-                                        isHoveredOnAllNotes = hoveredOnAllNotes
-                                        if (!hoveredOnAllNotes) {
+                                        val hoveredOnBackParent = backToParentBounds?.contains(dragTouchPositionInRoot) == true
+                                        val hoveredOnAllNotes = allNotesBounds?.contains(dragTouchPositionInRoot) == true
+                                        isHoveredOnAllNotes = hoveredOnAllNotes || hoveredOnBackParent
+                                        if (!isHoveredOnAllNotes) {
                                             hoveredFolderId = folderBoundsMap.entries.firstOrNull { (fId, rect) ->
-                                                rect.contains(dragTouchPositionInRoot) &&
+                                                !rect.isEmpty &&
+                                                    rect.contains(dragTouchPositionInRoot) &&
                                                     fId != folder.id &&
+                                                    fId != activeFolder?.id &&
                                                     !isDescendantOf(fId, folder.id) &&
                                                     fId !in selectedFolderIds
                                             }?.key
@@ -1951,7 +2042,11 @@ fun NoteshelfScreen(
                                     },
                                     onDragEnd = {
                                         if (totalDragDistance >= 40f) {
-                                            if (isHoveredOnAllNotes) {
+                                            val droppedOnBackParent = backToParentBounds?.contains(dragTouchPositionInRoot) == true
+                                            val parentTargetId = if (droppedOnBackParent) activeFolder?.parentId else null
+                                            if (parentTargetId != null) {
+                                                handleDropFolderOnFolder(parentTargetId)
+                                            } else if (isHoveredOnAllNotes) {
                                                 handleDropOnAllNotes()
                                             } else if (hoveredFolderId != null && draggedFolder != null) {
                                                 handleDropFolderOnFolder(hoveredFolderId!!)
@@ -2012,12 +2107,12 @@ fun NoteshelfScreen(
                                 onDrag = { dragAmount ->
                                     dragTouchPositionInRoot += dragAmount
                                     totalDragDistance += dragAmount.getDistance()
-                                    val hoveredOnAllNotes = (allNotesBounds?.contains(dragTouchPositionInRoot) == true) ||
-                                        (backToParentBounds?.contains(dragTouchPositionInRoot) == true)
-                                    isHoveredOnAllNotes = hoveredOnAllNotes
-                                    if (!hoveredOnAllNotes) {
-                                        hoveredFolderId = folderBoundsMap.entries.firstOrNull { (_, rect) ->
-                                            rect.contains(dragTouchPositionInRoot)
+                                    val hoveredOnBackParent = backToParentBounds?.contains(dragTouchPositionInRoot) == true
+                                    val hoveredOnAllNotes = allNotesBounds?.contains(dragTouchPositionInRoot) == true
+                                    isHoveredOnAllNotes = hoveredOnAllNotes || hoveredOnBackParent
+                                    if (!isHoveredOnAllNotes) {
+                                        hoveredFolderId = folderBoundsMap.entries.firstOrNull { (fId, rect) ->
+                                            fId != activeFolder?.id && !rect.isEmpty && rect.contains(dragTouchPositionInRoot)
                                         }?.key
                                     } else {
                                         hoveredFolderId = null
@@ -2025,7 +2120,11 @@ fun NoteshelfScreen(
                                 },
                                 onDragEnd = {
                                     if (totalDragDistance >= 40f) {
-                                        if (isHoveredOnAllNotes) {
+                                        val droppedOnBackParent = backToParentBounds?.contains(dragTouchPositionInRoot) == true
+                                        val parentTargetId = if (droppedOnBackParent) activeFolder?.parentId else null
+                                        if (parentTargetId != null) {
+                                            handleDropOnFolder(parentTargetId)
+                                        } else if (isHoveredOnAllNotes) {
                                             handleDropOnAllNotes()
                                         } else if (hoveredFolderId != null && draggedNotebook != null) {
                                             handleDropOnFolder(hoveredFolderId!!)
@@ -2347,8 +2446,10 @@ fun NoteshelfScreen(
         NewHandwrittenNotebookModal(
             onDismiss = { showNewNotebookDialog = false },
             onCreate = { title, cover, template, password ->
+                val targetFolderId = activeFolder?.id ?: "unfiled"
                 val newNote = GraphiteRepository.createNotebook(
                     title = title,
+                    folderId = targetFolderId,
                     cover = cover,
                     paperStyle = template,
                     password = password
@@ -2927,13 +3028,19 @@ fun NoteshelfScreen(
             notes = targetNotes,
             isDeleting = isDeletingNotesCloud,
             onDismiss = {
-                if (!isDeletingNotesCloud) notesToDelete = null
+                if (!isDeletingNotesCloud) {
+                    notesToDelete = null
+                    pendingFoldersToDelete = emptyList()
+                }
             },
             onDeleteDeviceOnly = {
+                pendingFoldersToDelete.forEach { GraphiteRepository.deleteFolder(it) }
+                pendingFoldersToDelete = emptyList()
                 targetNotes.forEach { n ->
                     GraphiteRepository.permanentlyDeleteNotebook(n.id)
                 }
                 selectedNotebookIds = selectedNotebookIds - targetNotes.map { it.id }.toSet()
+                selectedFolderIds = emptySet()
                 notesToDelete = null
                 Toast.makeText(context, if (targetNotes.size == 1) "Deleted from device" else "Deleted ${targetNotes.size} notes from device", Toast.LENGTH_SHORT).show()
             },
@@ -2944,11 +3051,14 @@ fun NoteshelfScreen(
                         val ids = targetNotes.map { it.id }
                         syncManager.deleteNotesFromCloud(ids)
                     } catch (_: Exception) {}
+                    pendingFoldersToDelete.forEach { GraphiteRepository.deleteFolder(it) }
+                    pendingFoldersToDelete = emptyList()
                     targetNotes.forEach { n ->
                         GraphiteRepository.permanentlyDeleteNotebook(n.id)
                     }
                     isDeletingNotesCloud = false
                     selectedNotebookIds = selectedNotebookIds - targetNotes.map { it.id }.toSet()
+                    selectedFolderIds = emptySet()
                     notesToDelete = null
                     val msg = if (targetNotes.size == 1) {
                         "Deleted from device & Supabase cloud"
@@ -3677,6 +3787,7 @@ private fun FolderListRow(
  * 2. Stationary hold (>= 380ms): calls onLongClick (selects the note / enters selection mode).
  * 3. Touch and move past touchSlop: starts immediate drag-and-drop into folders.
  */
+@Composable
 private fun Modifier.notebookTapDragModifier(
     key: Any?,
     isSelected: Boolean = false,
@@ -3688,78 +3799,94 @@ private fun Modifier.notebookTapDragModifier(
     onDragEnd: (() -> Unit)? = null,
     onDragCancel: (() -> Unit)? = null,
     getRootPosition: () -> Offset = { Offset.Zero }
-): Modifier = this.pointerInput(key, isSelected, isSelectionMode) {
-    awaitEachGesture {
-        val down = awaitFirstDown(requireUnconsumed = false)
-        val startPos = down.position
-        val touchSlop = viewConfiguration.touchSlop
-        val longPressTimeout = 350L
+): Modifier {
+    val currentIsSelectionMode by rememberUpdatedState(isSelectionMode)
+    val currentOnClick by rememberUpdatedState(onClick)
+    val currentOnLongClick by rememberUpdatedState(onLongClick)
+    val currentOnDragStart by rememberUpdatedState(onDragStart)
+    val currentOnDrag by rememberUpdatedState(onDrag)
+    val currentOnDragEnd by rememberUpdatedState(onDragEnd)
+    val currentOnDragCancel by rememberUpdatedState(onDragCancel)
+    val currentGetRootPosition by rememberUpdatedState(getRootPosition)
 
-        var isLongPressActive = false
-        var isDragging = false
-        val pointerId = down.id
+    return this.pointerInput(key) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            val startPos = down.position
+            val touchSlop = viewConfiguration.touchSlop
 
-        val immediateDragAllowed = isSelectionMode && isSelected && onDragStart != null
+            var isLongPressActive = false
+            var isDragging = false
+            val pointerId = down.id
 
-        // Phase 1: Wait for 320ms hold, tap release, or scroll movement
-        try {
-            withTimeout(320L) {
-                while (true) {
-                    val event = awaitPointerEvent()
-                    val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+            // Phase 1: Wait for 320ms hold, tap release, or scroll movement
+            try {
+                withTimeout(320L) {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == pointerId } ?: break
 
-                    if (!change.pressed) {
-                        // Lifted before timeout -> Tap!
-                        val distance = (change.position - startPos).getDistance()
-                        if (distance <= touchSlop) {
-                            change.consume()
-                            onClick()
+                        if (!change.pressed) {
+                            // Lifted before timeout -> Tap!
+                            val distance = (change.position - startPos).getDistance()
+                            if (distance <= touchSlop) {
+                                change.consume()
+                                currentOnClick()
+                            }
+                            return@withTimeout
                         }
-                        return@withTimeout
-                    }
 
-                    val distance = (change.position - startPos).getDistance()
-                    if (distance > touchSlop) {
-                        // User swiped or moved finger before timeout -> SCROLL!
-                        // Do NOT consume pointer, yield immediately so list/grid scrolls smoothly.
-                        // NEVER initiate drag on a fast scroll gesture, even if notes are selected!
-                        return@withTimeout
+                        val distance = (change.position - startPos).getDistance()
+                        if (distance > touchSlop) {
+                            // User swiped or moved finger before timeout -> SCROLL!
+                            // Do NOT consume pointer, yield immediately so list/grid scrolls smoothly.
+                            return@withTimeout
+                        }
                     }
                 }
-            }
-        } catch (_: Exception) {
-            // Held stationary for timeout!
-            isLongPressActive = true
-            down.consume()
-            if (!isSelectionMode) {
-                onLongClick()
-            }
-        }
-
-        // Phase 2: If long press triggered or drag activated, handle drag-and-drop or release
-        if (isLongPressActive) {
-            while (true) {
-                val event = awaitPointerEvent()
-                val change = event.changes.firstOrNull { it.id == pointerId } ?: break
-
-                if (!change.pressed) {
-                    if (isDragging) {
-                        onDragEnd?.invoke()
-                    }
-                    break
+            } catch (_: kotlinx.coroutines.TimeoutCancellationException) {
+                // Held stationary for timeout!
+                isLongPressActive = true
+                down.consume()
+                if (!currentIsSelectionMode) {
+                    currentOnLongClick()
                 }
+            }
 
-                change.consume()
-                val moveDist = (change.position - startPos).getDistance()
-                if (onDragStart != null) {
-                    if (!isDragging && moveDist > touchSlop) {
-                        isDragging = true
-                        val rootStart = getRootPosition() + change.position
-                        onDragStart.invoke(rootStart)
+            // Phase 2: If long press triggered, handle drag-and-drop or clean cancellation
+            if (isLongPressActive) {
+                var endedCleanly = false
+                try {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+
+                        if (!change.pressed) {
+                            if (isDragging) {
+                                currentOnDragEnd?.invoke()
+                            }
+                            endedCleanly = true
+                            break
+                        }
+
+                        change.consume()
+                        val moveDist = (change.position - startPos).getDistance()
+                        val startCb = currentOnDragStart
+                        if (startCb != null) {
+                            if (!isDragging && moveDist > touchSlop) {
+                                isDragging = true
+                                val rootStart = currentGetRootPosition() + change.position
+                                startCb.invoke(rootStart)
+                            }
+                            if (isDragging) {
+                                val dragAmount = change.position - change.previousPosition
+                                currentOnDrag?.invoke(dragAmount)
+                            }
+                        }
                     }
-                    if (isDragging) {
-                        val dragAmount = change.position - change.previousPosition
-                        onDrag?.invoke(dragAmount)
+                } finally {
+                    if (isDragging && !endedCleanly) {
+                        currentOnDragCancel?.invoke()
                     }
                 }
             }

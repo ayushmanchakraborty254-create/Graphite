@@ -83,7 +83,10 @@ fun ReadingScreen(
             )
 
             Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = { showSearchBar = !showSearchBar }) {
+                IconButton(onClick = {
+                    if (showSearchBar) searchQuery = ""
+                    showSearchBar = !showSearchBar
+                }) {
                     Icon(
                         imageVector = Icons.Default.Search,
                         contentDescription = "Search Reading",
@@ -122,6 +125,7 @@ fun ReadingScreen(
         }
 
         // Recent Books List or Grid (Strictly books that have been opened / read)
+        var selectedBookForDetails by remember { mutableStateOf<Book?>(null) }
         val recentBooks = remember(books) {
             books.filter { it.hasBeenRead && it.lastReadTimeMillis > 0L }
                 .sortedByDescending { it.lastReadTimeMillis }
@@ -177,7 +181,7 @@ fun ReadingScreen(
                 modifier = Modifier.fillMaxSize(),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
-                contentPadding = PaddingValues(bottom = 24.dp)
+                contentPadding = PaddingValues(bottom = 116.dp)
             ) {
                 items(filteredBooks.size, key = { filteredBooks[it].id }) { idx ->
                     val book = filteredBooks[idx]
@@ -190,15 +194,48 @@ fun ReadingScreen(
         } else {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+                contentPadding = PaddingValues(bottom = 116.dp)
             ) {
                 items(filteredBooks, key = { it.id }) { book ->
                     RecentBookCard(
                         book = book,
-                        onOpen = { onOpenBook(book.id) }
+                        onOpen = { onOpenBook(book.id) },
+                        onShowDetails = { selectedBookForDetails = book }
                     )
                 }
             }
+        }
+
+        selectedBookForDetails?.let { detailBook ->
+            AlertDialog(
+                onDismissRequest = { selectedBookForDetails = null },
+                title = { Text(detailBook.title, color = Color.White, fontWeight = FontWeight.Bold) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Author: ${detailBook.author.ifBlank { "Unknown" }}", color = Color.LightGray, fontSize = 13.sp)
+                        Text("Progress: ${detailBook.progressPercent}% (Page ${detailBook.currentChapter + 1} / ${detailBook.totalChapters})", color = Color.LightGray, fontSize = 13.sp)
+                        if (!detailBook.driveFolderName.isNullOrBlank()) {
+                            Text("Drive Folder: ${detailBook.driveFolderName}", color = Color(0xFF00BCD4), fontSize = 12.sp)
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        val openId = detailBook.id
+                        selectedBookForDetails = null
+                        onOpenBook(openId)
+                    }) {
+                        Text("Open Reader", color = GraphiteOrange, fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { selectedBookForDetails = null }) {
+                        Text("Close", color = Color.Gray)
+                    }
+                },
+                containerColor = GraphiteSurfaceVariant
+            )
         }
     }
 
@@ -323,7 +360,8 @@ private fun RecentBookGridCard(
 @Composable
 private fun RecentBookCard(
     book: Book,
-    onOpen: () -> Unit
+    onOpen: () -> Unit,
+    onShowDetails: () -> Unit = {}
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
     val context = LocalContext.current
@@ -415,7 +453,10 @@ private fun RecentBookCard(
                 )
                 DropdownMenuItem(
                     text = { Text("Book Details", color = Color.White) },
-                    onClick = { menuExpanded = false }
+                    onClick = {
+                        menuExpanded = false
+                        onShowDetails()
+                    }
                 )
                 DropdownMenuItem(
                     text = { Text("Mark as Completed", color = Color.White) },

@@ -21,11 +21,12 @@ object FileSharingHelper {
     }
 
     private fun getFileUri(context: Context, file: File, displayName: String? = null): Uri {
-        val tempDir = File(context.cacheDir, "shared_temp").apply { mkdirs() }
+        val baseDir = File(context.cacheDir, "shared_temp").apply { mkdirs() }
+        val uniqueDir = File(baseDir, java.util.UUID.randomUUID().toString().take(8)).apply { mkdirs() }
         val ext = file.extension.ifBlank { "pdf" }
         val rawName = displayName ?: file.nameWithoutExtension.replace(Regex("^[0-9a-fA-F\\-]{36}_"), "")
         val safeName = sanitizeFileName(rawName)
-        val destFile = File(tempDir, "$safeName.$ext")
+        val destFile = File(uniqueDir, "$safeName.$ext")
         file.copyTo(destFile, overwrite = true)
         return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", destFile)
     }
@@ -227,9 +228,10 @@ object FileSharingHelper {
     }
 
     private fun generateNotePdfUri(context: Context, notebook: NotebookItem, includeEdits: Boolean = true): Uri {
-        val shareDir = File(context.cacheDir, "shared_notes").apply { mkdirs() }
+        val baseDir = File(context.cacheDir, "shared_notes").apply { mkdirs() }
+        val uniqueDir = File(baseDir, java.util.UUID.randomUUID().toString().take(8)).apply { mkdirs() }
         val safeName = sanitizeFileName(notebook.title)
-        val pdfFile = File(shareDir, "$safeName.pdf")
+        val pdfFile = File(uniqueDir, "$safeName.pdf")
         val pdfBytes = NotePdfGenerator.generatePdf(notebook, includeEdits = includeEdits)
         pdfFile.writeBytes(pdfBytes)
         return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", pdfFile)

@@ -24,6 +24,14 @@ import java.util.*
 
 object GraphiteRepository {
 
+    private fun isSafeWorkspaceMode(): Boolean {
+        return try {
+            com.graphite.app.GraphiteApplication.instance.safeWorkspaceMode
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     private val sampleTreasureIslandContent = """
         TREASURE ISLAND
         By Robert Louis Stevenson
@@ -439,16 +447,44 @@ object GraphiteRepository {
         return candidate
     }
 
-    fun addImportedNotebook(notebook: NotebookItem): NotebookItem {
+    fun disambiguateCopyNoteTitle(baseTitle: String): String {
+        val existingTitles = synchronized(repoLock) {
+            val currentUid = activeUserId ?: "default"
+            (userNotebooksMap[currentUid] ?: emptyList())
+                .filter { !it.isDeleted }
+                .map { it.title }
+                .toSet()
+        }
+        var counter = 1
+        var candidate = "$baseTitle($counter)"
+        while (existingTitles.contains(candidate)) {
+            counter++
+            candidate = "$baseTitle($counter)"
+        }
+        return candidate
+    }
+
+    fun disambiguateCopyBookTitle(baseTitle: String): String {
+        val existingTitles = _books.value.map { it.title }.toSet()
+        var counter = 1
+        var candidate = "$baseTitle($counter)"
+        while (existingTitles.contains(candidate)) {
+            counter++
+            candidate = "$baseTitle($counter)"
+        }
+        return candidate
+    }
+
+    fun addImportedNotebook(notebook: NotebookItem, autoDisambiguate: Boolean = true): NotebookItem {
         val finalNote: NotebookItem
         synchronized(repoLock) {
             val currentUid = activeUserId ?: "default"
             val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
-            val disambiguatedTitle = disambiguateNoteTitle(notebook.title)
+            val resolvedTitle = if (autoDisambiguate) disambiguateNoteTitle(notebook.title) else notebook.title
             finalNote = notebook.copy(
                 id = UUID.randomUUID().toString(),
                 userId = currentUid,
-                title = disambiguatedTitle,
+                title = resolvedTitle,
                 createdAtMillis = System.currentTimeMillis(),
                 updatedAtMillis = System.currentTimeMillis()
             )
@@ -457,6 +493,7 @@ object GraphiteRepository {
             _stats.update { it.copy(notesCount = _notebooks.value.size) }
         }
         saveToDisk()
+        triggerSupabaseAutoSync(debounceMs = 500L)
         return finalNote
     }
 
@@ -499,6 +536,7 @@ object GraphiteRepository {
             _stats.update { it.copy(notesCount = _notebooks.value.size) }
         }
         saveToDisk()
+        triggerSupabaseAutoSync(debounceMs = 500L)
         return newNotebook
     }
 
@@ -535,7 +573,12 @@ object GraphiteRepository {
                 changed = true
             }
         }
-        if (changed) saveToDisk()
+        if (changed) {
+            saveToDisk()
+            if (!isSafeWorkspaceMode()) {
+                triggerSupabaseAutoSync(debounceMs = 500L)
+            }
+        }
     }
 
     fun updateTextNotebook(id: String, title: String, lines: List<String>) {
@@ -590,7 +633,10 @@ object GraphiteRepository {
                 changed = true
             }
         }
-        if (changed) saveToDisk()
+        if (changed) {
+            saveToDisk()
+            triggerSupabaseAutoSync(debounceMs = 1200L)
+        }
     }
 
     fun updateNotebookLines(id: String, lines: List<String>) {
@@ -615,7 +661,10 @@ object GraphiteRepository {
                 changed = true
             }
         }
-        if (changed) saveToDisk()
+        if (changed) {
+            saveToDisk()
+            triggerSupabaseAutoSync(debounceMs = 600L)
+        }
     }
 
     fun updateNotebookCover(id: String, cover: NotebookCover) {
@@ -686,6 +735,31 @@ object GraphiteRepository {
         if (changed) saveToDisk()
     }
 
+    fun updateNotebookPageCount(id: String, newPageCount: Int) {
+        val safeCount = newPageCount.coerceAtLeast(1)
+        val now = System.currentTimeMillis()
+        var changed = false
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "default"
+            val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
+            val index = userList.indexOfFirst { it.id == id }
+            if (index != -1) {
+                val existing = userList[index]
+                if (existing.pageCount != safeCount) {
+                    userList[index] = existing.copy(pageCount = safeCount, updatedAtMillis = now)
+                    _notebooks.value = userList.filter { !it.isDeleted }
+                    changed = true
+                }
+            }
+        }
+        if (changed) {
+            saveToDisk()
+            if (!isSafeWorkspaceMode()) {
+                triggerSupabaseAutoSync()
+            }
+        }
+    }
+
     fun deleteNotebook(id: String) {
         val now = System.currentTimeMillis()
         var changed = false
@@ -707,7 +781,10 @@ object GraphiteRepository {
                 changed = true
             }
         }
-        if (changed) saveToDisk()
+        if (changed) {
+            saveToDisk()
+            triggerSupabaseAutoSync(debounceMs = 300L)
+        }
     }
 
     fun toggleStarNotebook(id: String) {
@@ -723,7 +800,10 @@ object GraphiteRepository {
                 changed = true
             }
         }
-        if (changed) saveToDisk()
+        if (changed) {
+            saveToDisk()
+            triggerSupabaseAutoSync(debounceMs = 400L)
+        }
     }
 
     fun toggleBookmarkNotebook(id: String) {
@@ -739,7 +819,10 @@ object GraphiteRepository {
                 changed = true
             }
         }
-        if (changed) saveToDisk()
+        if (changed) {
+            saveToDisk()
+            triggerSupabaseAutoSync(debounceMs = 400L)
+        }
     }
 
     fun renameNotebook(id: String, newTitle: String) {
@@ -756,7 +839,10 @@ object GraphiteRepository {
                 changed = true
             }
         }
-        if (changed) saveToDisk()
+        if (changed) {
+            saveToDisk()
+            triggerSupabaseAutoSync(debounceMs = 400L)
+        }
     }
 
     fun moveNotebookToFolder(id: String, targetFolderId: String) {
@@ -794,7 +880,10 @@ object GraphiteRepository {
                 changed = true
             }
         }
-        if (changed) saveToDisk()
+        if (changed) {
+            saveToDisk()
+            triggerSupabaseAutoSync(debounceMs = 300L)
+        }
     }
 
     fun permanentlyDeleteNotebook(id: String) {
@@ -815,20 +904,55 @@ object GraphiteRepository {
             } catch (_: Throwable) {}
         }
         saveToDisk()
+        triggerSupabaseCloudDelete(listOf(id))
     }
 
     fun emptyTrash() {
-        var changed = false
+        val trashedIds = mutableListOf<String>()
+        val filesToDelete = mutableListOf<String>()
         synchronized(repoLock) {
             val currentUid = activeUserId ?: "default"
             val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
+            userList.filter { it.isDeleted }.forEach {
+                trashedIds.add(it.id)
+                it.filePath?.let { path -> filesToDelete.add(path) }
+            }
             if (userList.removeAll { it.isDeleted }) {
                 _notebooks.value = userList.filter { !it.isDeleted }
                 _stats.update { it.copy(notesCount = _notebooks.value.size) }
-                changed = true
             }
         }
-        if (changed) saveToDisk()
+        filesToDelete.forEach { path ->
+            try {
+                val f = File(path)
+                if (f.exists()) f.delete()
+            } catch (_: Throwable) {}
+        }
+        if (trashedIds.isNotEmpty()) {
+            saveToDisk()
+            triggerSupabaseCloudDelete(trashedIds)
+        }
+    }
+
+    private fun triggerSupabaseAutoSync(debounceMs: Long = 500L) {
+        try {
+            val app = com.graphite.app.GraphiteApplication.instance
+            if (app.safeWorkspaceMode) return
+            app.supabaseSyncManager.triggerAutoSync(debounceMs = debounceMs)
+        } catch (_: Throwable) {}
+    }
+
+    private fun triggerSupabaseCloudDelete(ids: List<String>) {
+        if (ids.isEmpty()) return
+        try {
+            val app = com.graphite.app.GraphiteApplication.instance
+            if (app.safeWorkspaceMode) return
+            storageScope.launch {
+                try {
+                    app.supabaseSyncManager.deleteNotesFromCloud(ids)
+                } catch (_: Throwable) {}
+            }
+        } catch (_: Throwable) {}
     }
 
     fun getAllNotesIncludingDeleted(): List<NotebookItem> = synchronized(repoLock) {
@@ -943,7 +1067,11 @@ object GraphiteRepository {
                             mimeType = resolvedMimeType,
                             originalFileName = resolvedFileName,
                             pageCount = resolvedPageCount,
-                            folderId = normalizedFolderId
+                            folderId = normalizedFolderId,
+                            lastOpenedPage = local.lastOpenedPage,
+                            driveFileId = remote.driveFileId ?: local.driveFileId,
+                            isUploadedToDrive = remote.isUploadedToDrive || local.isUploadedToDrive,
+                            hasPhotos = remote.hasPhotos || local.hasPhotos
                         )
                     } else if (!hasLocalFile && resolvedFilePath != null) {
                         localMap[remote.id] = local.copy(
@@ -1117,7 +1245,7 @@ object GraphiteRepository {
                 for (i in userNotes.indices) {
                     val n = userNotes[i]
                     if (n.folderId in deletedFolderIds) {
-                        userNotes[i] = n.copy(folderId = "unfiled")
+                        userNotes[i] = n.copy(folderId = "unfiled", updatedAtMillis = System.currentTimeMillis())
                         notesModified = true
                     }
                 }
@@ -1276,7 +1404,41 @@ object GraphiteRepository {
                 changed = true
             }
         }
-        if (changed) saveToDisk()
+        if (changed) {
+            saveToDisk()
+            if (!isSafeWorkspaceMode()) {
+                triggerSupabaseAutoSync(debounceMs = 500L)
+            }
+        }
+    }
+
+    fun updateVoiceClipTranscription(notebookId: String, clipId: String, transcriptionText: String) {
+        var changed = false
+        synchronized(repoLock) {
+            val currentUid = activeUserId ?: "default"
+            val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
+            val idx = userList.indexOfFirst { it.id == notebookId }
+            if (idx != -1) {
+                val note = userList[idx]
+                val updatedClips = note.voiceNotes.map { clip ->
+                    if (clip.id == clipId) clip.copy(transcription = transcriptionText) else clip
+                }
+                if (updatedClips != note.voiceNotes) {
+                    userList[idx] = note.copy(
+                        voiceNotes = updatedClips,
+                        updatedAtMillis = System.currentTimeMillis()
+                    )
+                    _notebooks.value = userList.filter { !it.isDeleted }
+                    changed = true
+                }
+            }
+        }
+        if (changed) {
+            saveToDisk()
+            if (!isSafeWorkspaceMode()) {
+                triggerSupabaseAutoSync(debounceMs = 500L)
+            }
+        }
     }
 
 
@@ -1285,11 +1447,9 @@ object GraphiteRepository {
         if (t.contains('.')) {
             t = t.substringBeforeLast('.')
         }
-        // Remove trailing " (1)", " (2)", etc.
-        t = t.replace(Regex("\\s*\\(\\d+\\)$"), "")
         // Replace underscores and hyphens with spaces
         t = t.replace('_', ' ').replace('-', ' ')
-        // Remove extra spaces and lowercase
+        // Remove extra spaces and lowercase (preserve explicit "(1)" / "(2)" copies)
         return t.replace("\\s+".toRegex(), " ").trim().lowercase()
     }
 
@@ -1381,31 +1541,22 @@ object GraphiteRepository {
         val currentUid = targetUid ?: activeUserId ?: return false
         val userList = userNotebooksMap.getOrPut(currentUid) { mutableListOf() }
         val removedGhosts = userList.removeAll { it.id == "graphite_folders_registry" || it.title == "__GRAPHITE_FOLDERS__" }
-        val activeNotes = userList.filter { !it.isDeleted }
-        val titleGroups = activeNotes.groupBy { it.title.trim().lowercase() }
-        val toRemove = mutableSetOf<String>()
 
-        for ((_, group) in titleGroups) {
-            if (group.size > 1) {
-                // Keep the best version: prefer files/strokes, then latest updatedAtMillis
-                val best = group.maxWithOrNull(
-                    compareBy<NotebookItem> { !it.filePath.isNullOrBlank() }
-                        .thenBy { it.initialStrokes.isNotEmpty() }
-                        .thenBy { it.updatedAtMillis }
-                ) ?: group.first()
-
-                for (dup in group) {
-                    if (dup.id != best.id) {
-                        toRemove.add(dup.id)
-                    }
-                }
+        // Only deduplicate identical IDs (never purge distinct user notes in different folders by title alone)
+        val seenIds = HashSet<String>()
+        val deduped = ArrayList<NotebookItem>(userList.size)
+        var removedDupIds = false
+        for (note in userList.sortedByDescending { it.updatedAtMillis }) {
+            if (seenIds.add(note.id)) {
+                deduped.add(note)
+            } else {
+                removedDupIds = true
             }
         }
 
-        if (toRemove.isNotEmpty() || removedGhosts) {
-            if (toRemove.isNotEmpty()) {
-                userList.removeAll { it.id in toRemove }
-            }
+        if (removedDupIds || removedGhosts) {
+            userList.clear()
+            userList.addAll(deduped)
             _notebooks.value = userList.filter { !it.isDeleted }
             _stats.update { it.copy(notesCount = _notebooks.value.size) }
             return true
@@ -1471,7 +1622,7 @@ object GraphiteRepository {
                     for (i in 0 until arr.length()) {
                         try {
                             val nb = notebookFromJson(arr.getJSONObject(i))
-                            if (!nb.id.startsWith("note_") && !nb.title.startsWith("Ass")) {
+                            if (!nb.id.startsWith("note_")) {
                                 list.add(nb)
                             }
                         } catch (_: Throwable) {}
@@ -1568,12 +1719,27 @@ object GraphiteRepository {
         }
 
         val shouldPersistCleaned = synchronized(repoLock) {
-            userNotebooksMap.clear()
-            userNotebooksMap.putAll(loadedNotes)
-            userBooksMap.clear()
-            userBooksMap.putAll(loadedBooks)
-            userFoldersMap.clear()
-            userFoldersMap.putAll(loadedFolders)
+            for ((uid, notes) in loadedNotes) {
+                val existing = userNotebooksMap.getOrPut(uid) { mutableListOf() }
+                val existingIds = existing.mapTo(HashSet()) { it.id }
+                for (n in notes) {
+                    if (existingIds.add(n.id)) existing.add(n)
+                }
+            }
+            for ((uid, bks) in loadedBooks) {
+                val existing = userBooksMap.getOrPut(uid) { mutableListOf() }
+                val existingIds = existing.mapTo(HashSet()) { it.id }
+                for (b in bks) {
+                    if (existingIds.add(b.id)) existing.add(b)
+                }
+            }
+            for ((uid, flds) in loadedFolders) {
+                val existing = userFoldersMap.getOrPut(uid) { mutableListOf() }
+                val existingIds = existing.mapTo(HashSet()) { it.id }
+                for (f in flds) {
+                    if (existingIds.add(f.id)) existing.add(f)
+                }
+            }
 
             val currentUid = activeUserId
             if (currentUid == null) {
@@ -1837,9 +2003,9 @@ object GraphiteRepository {
                 category = coverObj.optString("category", "PLAIN"),
                 colorHex = coverObj.optLong("colorHex", 0xFF45A5B5),
                 name = coverObj.optString("name", "Teal"),
-                bandColorHex = if (coverObj.has("bandColorHex")) coverObj.optLong("bandColorHex") else null,
-                patternType = if (coverObj.has("patternType")) coverObj.optString("patternType") else null,
-                customImageUri = if (coverObj.has("customImageUri")) coverObj.optString("customImageUri") else null
+                bandColorHex = if (coverObj.has("bandColorHex") && !coverObj.isNull("bandColorHex")) coverObj.optLong("bandColorHex") else null,
+                patternType = if (coverObj.has("patternType") && !coverObj.isNull("patternType")) coverObj.optString("patternType") else null,
+                customImageUri = if (coverObj.has("customImageUri") && !coverObj.isNull("customImageUri")) coverObj.optString("customImageUri") else null
             )
         } else NotebookCover()
 
@@ -1913,7 +2079,12 @@ object GraphiteRepository {
                 changed = true
             }
         }
-        if (changed) saveToDisk()
+        if (changed) {
+            saveToDisk()
+            if (!isSafeWorkspaceMode()) {
+                triggerSupabaseAutoSync(debounceMs = 500L)
+            }
+        }
     }
 
     fun bookToJson(book: Book): JSONObject {

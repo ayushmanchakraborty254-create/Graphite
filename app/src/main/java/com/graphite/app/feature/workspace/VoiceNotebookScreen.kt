@@ -3,6 +3,7 @@ package com.graphite.app.feature.workspace
 import android.Manifest
 import android.content.pm.PackageManager
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
@@ -70,10 +71,18 @@ fun VoiceNotebookScreen(
     val currentlyPlayingId by recorderManager.currentlyPlayingId.collectAsState()
     val playbackProgress by recorderManager.playbackProgress.collectAsState()
 
-    var clips by remember { mutableStateOf(notebook?.voiceNotes ?: emptyList()) }
-    var transcribingClipId by remember { mutableStateOf<String?>(null) }
-    var transcriptionResults by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
-    var showTranscriptionModeDialogForClip by remember { mutableStateOf<VoiceClip?>(null) }
+    var clips by remember(notebookId) { mutableStateOf(notebook?.voiceNotes ?: emptyList()) }
+    var transcribingClipId by remember(notebookId) { mutableStateOf<String?>(null) }
+    var transcriptionResults by remember(notebookId) { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var showTranscriptionModeDialogForClip by remember(notebookId) { mutableStateOf<VoiceClip?>(null) }
+
+    BackHandler {
+        if (showTranscriptionModeDialogForClip != null) {
+            showTranscriptionModeDialogForClip = null
+        } else {
+            onNavigateBack()
+        }
+    }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -335,6 +344,8 @@ fun VoiceNotebookScreen(
                                         if (res.isSuccess) {
                                             val text = res.getOrNull()?.text ?: ""
                                             transcriptionResults = transcriptionResults + (targetClip.id to text)
+                                            clips = clips.map { c -> if (c.id == targetClip.id) c.copy(transcription = text) else c }
+                                            GraphiteRepository.updateVoiceClipTranscription(notebookId, targetClip.id, text)
                                             Toast.makeText(context, "Transcribed via ${res.getOrNull()?.providerUsed}!", Toast.LENGTH_SHORT).show()
                                         } else {
                                             Toast.makeText(context, "Transcription error: ${res.exceptionOrNull()?.message}", Toast.LENGTH_LONG).show()

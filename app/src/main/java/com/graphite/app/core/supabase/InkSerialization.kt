@@ -35,10 +35,13 @@ object InkSerialization {
             val serialized = strokes.map { s ->
                 SerializedInkStroke(
                     id = s.id,
-                    points = s.points.map { p ->
-                        SerializedInkPoint(p.x, p.y, p.pressure, p.timestamp)
-                    },
-                    baseWidth = s.baseWidth,
+                    points = s.points
+                        .filter { p -> p.x.isFinite() && p.y.isFinite() }
+                        .map { p ->
+                            val safeP = if (p.pressure.isFinite()) p.pressure.coerceIn(0f, 1f) else 0.5f
+                            SerializedInkPoint(p.x, p.y, safeP, p.timestamp)
+                        },
+                    baseWidth = if (s.baseWidth.isFinite()) s.baseWidth else 1.5f,
                     colorArgb = s.color.value.toLong(),
                     toolType = s.toolType.name,
                     pageIndex = s.pageIndex,

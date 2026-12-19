@@ -51,11 +51,13 @@ fun KeepTextEditorScreen(
     val context = LocalContext.current
     val notebook = remember(notebookId) { GraphiteRepository.getNotebook(notebookId) }
 
-    var title by remember { mutableStateOf(notebook?.title ?: "Note") }
-    var noteBody by remember { mutableStateOf("") }
-    var checklistItems by remember { mutableStateOf<List<ChecklistItem>>(emptyList()) }
+    var title by remember(notebookId) { mutableStateOf(notebook?.title ?: "Note") }
+    var noteBody by remember(notebookId) { mutableStateOf("") }
+    var checklistItems by remember(notebookId) { mutableStateOf<List<ChecklistItem>>(emptyList()) }
     var showCheckedItems by remember { mutableStateOf(true) }
     var showVoiceDialog by remember { mutableStateOf(false) }
+    var isDeleted by remember(notebookId) { mutableStateOf(false) }
+    var hasLoaded by remember(notebookId) { mutableStateOf(false) }
 
     // Parse existing previewLines into checklist items and body text
     LaunchedEffect(notebookId) {
@@ -64,6 +66,7 @@ fun KeepTextEditorScreen(
             val parsedItems = mutableListOf<ChecklistItem>()
             val bodyLines = mutableListOf<String>()
             for (line in n.previewLines) {
+                if (line.startsWith("[GRAPHITE_")) continue
                 if (line.startsWith("[x] ")) {
                     parsedItems.add(ChecklistItem(text = line.removePrefix("[x] "), isDone = true))
                 } else if (line.startsWith("[ ] ")) {
@@ -75,17 +78,19 @@ fun KeepTextEditorScreen(
             checklistItems = parsedItems
             noteBody = bodyLines.joinToString("\n")
         }
+        hasLoaded = true
     }
 
     // Auto-save logic
     fun saveNote() {
+        if (isDeleted || !hasLoaded) return
         val serializedLines = mutableListOf<String>()
         checklistItems.forEach { item ->
             val prefix = if (item.isDone) "[x] " else "[ ] "
             serializedLines.add("$prefix${item.text.trim()}")
         }
-        if (noteBody.isNotBlank()) {
-            serializedLines.addAll(noteBody.lines().filter { it.isNotBlank() })
+        if (noteBody.isNotEmpty()) {
+            serializedLines.addAll(noteBody.split("\n"))
         }
         GraphiteRepository.updateTextNotebook(
             id = notebookId,
@@ -94,8 +99,17 @@ fun KeepTextEditorScreen(
         )
     }
 
+    val currentSaveNote by rememberUpdatedState(::saveNote)
+
+    DisposableEffect(notebookId) {
+        onDispose {
+            currentSaveNote()
+        }
+    }
+
     // Auto-save debounced on edits
     LaunchedEffect(title, checklistItems, noteBody) {
+        if (!hasLoaded) return@LaunchedEffect
         delay(400)
         saveNote()
     }
@@ -156,6 +170,7 @@ fun KeepTextEditorScreen(
                         )
                     }
                     IconButton(onClick = {
+                        isDeleted = true
                         GraphiteRepository.deleteNotebook(notebookId)
                         Toast.makeText(context, "Note moved to trash", Toast.LENGTH_SHORT).show()
                         onNavigateBack()

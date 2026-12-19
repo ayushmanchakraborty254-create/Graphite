@@ -43,15 +43,21 @@ class GoogleAccountManager(
 
     init {
         restoreFromStorage()
-        if (context != null && _currentUser.value == null && !_isGuestMode.value) {
+        if (context != null && !_isGuestMode.value) {
             restoreSession(context)
         }
     }
 
     fun restoreSession(ctx: Context) {
-        if (_currentUser.value != null || _isGuestMode.value) return
-        restoreFromStorage()
-        if (_currentUser.value != null || _isGuestMode.value) return
+        if (_isGuestMode.value) return
+        if (_currentUser.value == null) {
+            restoreFromStorage()
+        }
+
+        // If user profile already exists in storage and Supabase holds a verified GoTrue session, done.
+        if (_currentUser.value != null && supabaseAuthManager?.hasVerifiedGoTrueSession() == true) {
+            return
+        }
 
         try {
             val client = GoogleSignIn.getClient(ctx, getGoogleSignInOptions())
@@ -59,16 +65,18 @@ class GoogleAccountManager(
             if (lastAccount != null) {
                 val rawEmail = (lastAccount.account?.name ?: lastAccount.email)?.takeIf { it.isNotBlank() && it != "authorized_user" && it != "null" }
                 if (rawEmail != null) {
-                    val name = lastAccount.displayName ?: rawEmail.substringBefore("@")
-                    val profile = GoogleProfile(
-                        email = rawEmail,
-                        displayName = name,
-                        photoUrl = lastAccount.photoUrl?.toString(),
-                        idToken = lastAccount.idToken
-                    )
-                    setProfileDirectly(profile)
+                    if (_currentUser.value == null) {
+                        val name = lastAccount.displayName ?: rawEmail.substringBefore("@")
+                        val profile = GoogleProfile(
+                            email = rawEmail,
+                            displayName = name,
+                            photoUrl = lastAccount.photoUrl?.toString(),
+                            idToken = lastAccount.idToken
+                        )
+                        setProfileDirectly(profile)
+                    }
 
-                    // Silently refresh Google tokens in the background to get fresh ID token and refresh Supabase auth
+                    // Silently refresh Google tokens in the background to obtain a genuine Supabase GoTrue JWT
                     client.silentSignIn().addOnCompleteListener { task ->
                         if (task.isSuccessful) {
                             val refreshed = task.result
@@ -77,7 +85,10 @@ class GoogleAccountManager(
                                 secureStorage.putString(KEY_GOOGLE_ID_TOKEN, freshToken)
                                 CoroutineScope(Dispatchers.IO).launch {
                                     try {
-                                        supabaseAuthManager.signInWithGoogleIdToken(freshToken)
+                                        val authRes = supabaseAuthManager.signInWithGoogleIdToken(freshToken)
+                                        if (authRes.isSuccess) {
+                                            com.graphite.app.GraphiteApplication.instance.supabaseSyncManager.triggerAutoSync(debounceMs = 0L)
+                                        }
                                     } catch (_: Throwable) {}
                                 }
                             }
@@ -182,7 +193,7 @@ class GoogleAccountManager(
             val account: GoogleSignInAccount = task.getResult(ApiException::class.java)
 
             val rawEmail = (account.account?.name ?: account.email)?.takeIf { it.isNotBlank() && it != "authorized_user" && it != "null" }
-            val email = rawEmail ?: "user@gmail.com"
+            val email = rawEmail ?: return Result.failure(IllegalStateException("Google account email missing from sign-in result"))
             val name = account.displayName ?: email.substringBefore("@")
             val photoUrl = account.photoUrl?.toString()
             val idToken = account.idToken
@@ -279,7 +290,12 @@ class GoogleAccountManager(
     suspend fun ensureAuthenticatedWithSupabase(context: Context): Boolean = withContext(Dispatchers.IO) {
         if (supabaseAuthManager == null) return@withContext false
         val current = supabaseAuthManager.currentSession
-        if (current != null && !current.isExpired && current.accessToken.isNotBlank() && current.accessToken != GraphiteConfig.supabasePublishableKey) {
+        if (supabaseAuthManager.hasVerifiedGoTrueSession() &&
+            current != null &&
+            !current.isExpired &&
+            current.accessToken.isNotBlank() &&
+            current.accessToken != GraphiteConfig.supabasePublishableKey
+        ) {
             return@withContext true
         }
 

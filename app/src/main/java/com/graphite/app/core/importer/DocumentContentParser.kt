@@ -332,16 +332,21 @@ object DocumentContentParser {
 
     private fun parsePdf(bytes: ByteArray, baseTitle: String): ParsedDocument {
         var pageCount = 1
+        var temp: File? = null
         try {
-            val temp = File.createTempFile("preview_", ".pdf")
+            temp = File.createTempFile("preview_", ".pdf")
             temp.writeBytes(bytes)
-            val pfd = ParcelFileDescriptor.open(temp, ParcelFileDescriptor.MODE_READ_ONLY)
-            val renderer = PdfRenderer(pfd)
-            pageCount = renderer.pageCount
-            renderer.close()
-            pfd.close()
-            temp.delete()
-        } catch (_: Exception) {}
+            ParcelFileDescriptor.open(temp, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                PdfRenderer(pfd).use { renderer ->
+                    pageCount = renderer.pageCount
+                }
+            }
+        } catch (_: Throwable) {
+        } finally {
+            try {
+                temp?.delete()
+            } catch (_: Throwable) {}
+        }
 
         return ParsedDocument(
             title = baseTitle,

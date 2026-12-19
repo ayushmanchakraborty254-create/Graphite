@@ -1,5 +1,6 @@
 package com.graphite.app.feature.noteshelf
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -14,6 +15,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.graphite.app.data.model.NotebookCover
@@ -29,9 +32,18 @@ fun NewHandwrittenNotebookModal(
     var selectedTemplate by remember { mutableStateOf(PaperStyle.BLANK) }
     var password by remember { mutableStateOf<String?>(null) }
     var showPasswordInput by remember { mutableStateOf(false) }
+    var revealPassword by remember { mutableStateOf(false) }
 
     var isCoverPickerOpen by remember { mutableStateOf(false) }
     var isTemplatePickerOpen by remember { mutableStateOf(false) }
+
+    BackHandler {
+        when {
+            isCoverPickerOpen -> isCoverPickerOpen = false
+            isTemplatePickerOpen -> isTemplatePickerOpen = false
+            else -> onDismiss()
+        }
+    }
 
     if (isCoverPickerOpen) {
         FullCoverPickerSheet(
@@ -150,9 +162,14 @@ fun NewHandwrittenNotebookModal(
                             PaperStyle.RULED -> "Ruled"
                             PaperStyle.GRID -> "Grid"
                             PaperStyle.DOTTED -> "Dot"
-                            PaperStyle.CORNELL_A, PaperStyle.CORNELL_B -> "Cornell"
+                            PaperStyle.HEXAGONAL_GRID -> "Hex Grid"
+                            PaperStyle.ENGINEERING_GRID -> "Eng Grid"
+                            PaperStyle.CORNELL_A -> "Cornell A"
+                            PaperStyle.CORNELL_B -> "Cornell B"
                             PaperStyle.LEGAL -> "Legal"
-                            else -> "Template"
+                            PaperStyle.MUSIC_SCORE -> "Music"
+                            PaperStyle.GUITAR_TABLATURE -> "Guitar Tab"
+                            PaperStyle.GUITAR_SCORE -> "Guitar Score"
                         }
                         Row(
                             modifier = Modifier
@@ -195,7 +212,17 @@ fun NewHandwrittenNotebookModal(
                         onValueChange = { password = it.ifBlank { null } },
                         placeholder = { Text("Enter Password (optional)", color = Color.Gray) },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth().height(52.dp),
+                        visualTransformation = if (revealPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { revealPassword = !revealPassword }) {
+                                Icon(
+                                    imageVector = if (revealPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = if (revealPassword) "Hide password" else "Show password",
+                                    tint = Color.Gray
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth().height(56.dp),
                         shape = RoundedCornerShape(10.dp),
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = Color(0xFF00BCD4),
@@ -229,7 +256,13 @@ fun NewHandwrittenNotebookModal(
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
-                        .clickable { showPasswordInput = !showPasswordInput }
+                        .clickable {
+                            showPasswordInput = !showPasswordInput
+                            if (!showPasswordInput) {
+                                password = null
+                                revealPassword = false
+                            }
+                        }
                         .padding(horizontal = 12.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {

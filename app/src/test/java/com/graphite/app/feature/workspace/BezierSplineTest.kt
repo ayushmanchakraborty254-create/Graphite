@@ -75,4 +75,57 @@ class BezierSplineTest {
         assertEquals(baseWidth, midWidth, 0.001f)
         assertEquals(baseWidth, maxWidth, 0.001f)
     }
+
+    @Test
+    fun testFountainNibRadiusRespondsToPressureAndSpeed() {
+        val baseWidthPx = 4f
+        val lightFast = BezierSplineInterpolator.calculateFountainNibRadius(
+            baseWidthPx = baseWidthPx,
+            pressure = 0.1f,
+            velocityPxPerMs = 3.5f,
+            edgeTaperFactor = 1.0f
+        )
+        val heavySlow = BezierSplineInterpolator.calculateFountainNibRadius(
+            baseWidthPx = baseWidthPx,
+            pressure = 0.95f,
+            velocityPxPerMs = 0.1f,
+            edgeTaperFactor = 1.0f
+        )
+        val tipTaper = BezierSplineInterpolator.calculateFountainNibRadius(
+            baseWidthPx = baseWidthPx,
+            pressure = 0.8f,
+            velocityPxPerMs = 0.2f,
+            edgeTaperFactor = 0.25f
+        )
+
+        assertTrue("Heavy slow stroke should be wider than light fast stroke", heavySlow > lightFast)
+        assertTrue("Entry/exit tip taper should be razor-sharp", tipTaper < heavySlow * 0.5f)
+        assertTrue("Nib radius must stay positive", lightFast > 0f && tipTaper > 0f)
+    }
+
+    @Test
+    fun testFountainPenRibbonPathHandlesEmptySingleAndMultiPointStrokes() {
+        val emptyPath = BezierSplineInterpolator.createFountainPenRibbonPath(emptyList(), 2f)
+        val singlePath = BezierSplineInterpolator.createFountainPenRibbonPath(
+            listOf(InkPoint(10f, 10f, 0.5f, 100L)),
+            2f
+        )
+        val identicalPairPath = BezierSplineInterpolator.createFountainPenRibbonPath(
+            listOf(InkPoint(10f, 10f, 0.5f, 100L), InkPoint(10f, 10f, 0.6f, 110L)),
+            2f
+        )
+        val multiPath = BezierSplineInterpolator.createFountainPenRibbonPath(
+            listOf(
+                InkPoint(0f, 0f, 0.3f, 10L),
+                InkPoint(15f, 5f, 0.7f, 20L),
+                InkPoint(35f, 12f, 0.9f, 35L),
+                InkPoint(60f, 20f, 0.4f, 50L)
+            ),
+            2.5f
+        )
+        assertNotNull(emptyPath)
+        assertNotNull(singlePath)
+        assertNotNull(identicalPairPath)
+        assertNotNull(multiPath)
+    }
 }

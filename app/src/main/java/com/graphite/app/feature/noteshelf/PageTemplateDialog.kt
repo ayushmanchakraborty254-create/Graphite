@@ -1,5 +1,6 @@
 package com.graphite.app.feature.noteshelf
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -56,6 +57,8 @@ fun PageTemplateDialog(
     var densityValue by remember { mutableFloatStateOf(3f) }
     var lineWidthValue by remember { mutableFloatStateOf(2f) }
     var selectedTab by remember { mutableIntStateOf(0) } // 0=Built-in, 1=Custom
+
+    BackHandler(onBack = onDismiss)
 
     val paperColors = listOf(
         Color(0xFFFFFFFF), // White

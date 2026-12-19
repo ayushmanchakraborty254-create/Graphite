@@ -67,17 +67,28 @@ fun CanvasTextBoxOverlayItem(
     val density = LocalDensity.current
     val focusRequester = remember { FocusRequester() }
 
-    var currentText by remember(box.text) { mutableStateOf(box.text) }
-    var currentSize by remember(box.fontSizeSp) { mutableFloatStateOf(box.fontSizeSp) }
-    var currentColorHex by remember(box.colorHex) { mutableStateOf(box.colorHex) }
-    var isBold by remember(box.isBold) { mutableStateOf(box.isBold) }
-    var isItalic by remember(box.isItalic) { mutableStateOf(box.isItalic) }
-    var isUnderline by remember(box.isUnderline) { mutableStateOf(box.isUnderline) }
-    var isStrikethrough by remember(box.isStrikethrough) { mutableStateOf(box.isStrikethrough) }
-    var textAlign by remember(box.textAlign) { mutableStateOf(box.textAlign) }
-    var isAutoWidth by remember(box.isAutoWidth) { mutableStateOf(box.isAutoWidth) }
-    var currentFontFamily by remember(box.fontFamily) { mutableStateOf(box.fontFamily) }
-    var currentWidthRatio by remember(box.id, box.widthRatio) { mutableFloatStateOf(box.widthRatio.coerceIn(0.08f, 0.95f)) }
+    var currentText by remember(box.id) { mutableStateOf(box.text) }
+    var currentSize by remember(box.id) { mutableFloatStateOf(box.fontSizeSp) }
+    var currentColorHex by remember(box.id) { mutableStateOf(box.colorHex) }
+    var isBold by remember(box.id) { mutableStateOf(box.isBold) }
+    var isItalic by remember(box.id) { mutableStateOf(box.isItalic) }
+    var isUnderline by remember(box.id) { mutableStateOf(box.isUnderline) }
+    var isStrikethrough by remember(box.id) { mutableStateOf(box.isStrikethrough) }
+    var textAlign by remember(box.id) { mutableStateOf(box.textAlign) }
+    var isAutoWidth by remember(box.id) { mutableStateOf(box.isAutoWidth) }
+    var currentFontFamily by remember(box.id) { mutableStateOf(box.fontFamily) }
+    var currentWidthRatio by remember(box.id) { mutableFloatStateOf(box.widthRatio.coerceIn(0.08f, 0.95f)) }
+
+    LaunchedEffect(box.fontSizeSp) { currentSize = box.fontSizeSp }
+    LaunchedEffect(box.colorHex) { currentColorHex = box.colorHex }
+    LaunchedEffect(box.isBold) { isBold = box.isBold }
+    LaunchedEffect(box.isItalic) { isItalic = box.isItalic }
+    LaunchedEffect(box.isUnderline) { isUnderline = box.isUnderline }
+    LaunchedEffect(box.isStrikethrough) { isStrikethrough = box.isStrikethrough }
+    LaunchedEffect(box.textAlign) { textAlign = box.textAlign }
+    LaunchedEffect(box.isAutoWidth) { isAutoWidth = box.isAutoWidth }
+    LaunchedEffect(box.fontFamily) { currentFontFamily = box.fontFamily }
+    LaunchedEffect(box.widthRatio) { currentWidthRatio = box.widthRatio.coerceIn(0.08f, 0.95f) }
 
     var showColorPicker by remember { mutableStateOf(false) }
 

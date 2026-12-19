@@ -43,14 +43,15 @@ class VoiceRecorderManager(private val context: Context) {
 
     private var durationJob: Job? = null
     private var playbackJob: Job? = null
-    private val scope = CoroutineScope(Dispatchers.Main + Job())
+    private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
 
     fun startRecording(notebookId: String? = null): File? {
         stopRecording()
         val dir = File(context.filesDir, "voice_notes").apply { mkdirs() }
         val timeStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
+        val uniqueSuffix = UUID.randomUUID().toString().take(6)
         val prefix = if (notebookId != null) "note_${notebookId}_" else "voice_"
-        val file = File(dir, "${prefix}${timeStamp}.m4a")
+        val file = File(dir, "${prefix}${timeStamp}_${uniqueSuffix}.m4a")
         currentRecordingFile = file
 
         return try {
@@ -92,6 +93,10 @@ class VoiceRecorderManager(private val context: Context) {
             file
         } catch (e: Exception) {
             e.printStackTrace()
+            try { recorder?.release() } catch (_: Exception) {}
+            recorder = null
+            currentRecordingFile = null
+            try { if (file.exists() && file.length() == 0L) file.delete() } catch (_: Exception) {}
             _isRecording.value = false
             null
         }
@@ -100,11 +105,14 @@ class VoiceRecorderManager(private val context: Context) {
     fun stopRecording(pageIndex: Int = 0): VoiceClip? {
         durationJob?.cancel()
         val file = currentRecordingFile
+        currentRecordingFile = null
         val duration = _recordingDurationSec.value
         try {
             recorder?.stop()
             recorder?.release()
-        } catch (_: Exception) {}
+        } catch (_: Exception) {
+            try { recorder?.release() } catch (_: Exception) {}
+        }
         recorder = null
         _isRecording.value = false
         _recordingDurationSec.value = 0
@@ -119,6 +127,7 @@ class VoiceRecorderManager(private val context: Context) {
                 pageIndex = pageIndex
             )
         }
+        try { if (file != null && file.exists() && file.length() == 0L) file.delete() } catch (_: Exception) {}
         return null
     }
 
@@ -134,10 +143,14 @@ class VoiceRecorderManager(private val context: Context) {
         try {
             val mp = MediaPlayer().apply {
                 setDataSource(file.absolutePath)
-                prepare()
+                setOnErrorListener { _, _, _ ->
+                    stopPlayback()
+                    true
+                }
                 setOnCompletionListener {
                     stopPlayback()
                 }
+                prepare()
                 start()
             }
             player = mp

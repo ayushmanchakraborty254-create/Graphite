@@ -183,4 +183,41 @@ class WorkspaceViewModelTest {
         vm.undo()
         assertEquals(3, vm.uiState.value.strokes.size)
     }
+
+    @Test
+    fun testPrecisionEraseAndTranslateStrokesUndoRedoCleanly() {
+        val vm = WorkspaceViewModel()
+        val longStroke = InkStroke(
+            id = "long-stroke",
+            points = listOf(
+                InkPoint(0f, 0f),
+                InkPoint(40f, 0f),
+                InkPoint(80f, 0f),
+                InkPoint(120f, 0f)
+            ),
+            baseWidth = 3f,
+            toolType = InkToolType.FOUNTAIN_PEN
+        )
+        vm.addStroke(longStroke)
+
+        // Precision-erase middle segment around x=60
+        vm.eraseAt(60f, 0f, 15f, pageIndex = 0, mode = WorkspaceViewModel.EraserModeType.PRECISION_AREA)
+        assertEquals(2, vm.uiState.value.strokes.size)
+
+        // Undo removes fragments AND restores single original stroke without duplicates
+        vm.undo()
+        assertEquals(1, vm.uiState.value.strokes.size)
+        assertEquals("long-stroke", vm.uiState.value.strokes[0].id)
+
+        // Redo splits again
+        vm.redo()
+        assertEquals(2, vm.uiState.value.strokes.size)
+
+        // Translate first fragment via lasso and undo
+        val beforeX = vm.uiState.value.strokes[0].points[0].x
+        vm.translateStrokes(setOf(0), 25f, 10f)
+        assertEquals(beforeX + 25f, vm.uiState.value.strokes[0].points[0].x, 0.01f)
+        vm.undo()
+        assertEquals(beforeX, vm.uiState.value.strokes[0].points[0].x, 0.01f)
+    }
 }

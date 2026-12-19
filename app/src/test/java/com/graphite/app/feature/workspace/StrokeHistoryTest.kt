@@ -129,4 +129,52 @@ class StrokeHistoryTest {
         // Cannot undo further because s1 was evicted
         assertFalse(history.canUndo)
     }
+
+    @Test
+    fun testUndoRedoPrecisionEraseWithReplacementFragments() {
+        val history = StrokeHistoryManager()
+        val original = InkStroke(
+            id = "orig",
+            points = listOf(InkPoint(0f, 0f), InkPoint(50f, 0f), InkPoint(100f, 0f)),
+            baseWidth = 3f,
+            color = Color.White
+        )
+        val fragA = InkStroke(id = "fragA", points = listOf(InkPoint(0f, 0f), InkPoint(20f, 0f)))
+        val fragB = InkStroke(id = "fragB", points = listOf(InkPoint(80f, 0f), InkPoint(100f, 0f)))
+
+        var strokes = listOf(fragA, fragB)
+        history.recordEraseStrokes(
+            erasedItems = listOf(IndexedStroke(0, original)),
+            replacementStrokes = listOf(fragA, fragB)
+        )
+
+        strokes = history.undo(strokes)
+        assertEquals(1, strokes.size)
+        assertEquals("orig", strokes[0].id)
+
+        strokes = history.redo(strokes)
+        assertEquals(2, strokes.size)
+        assertEquals(listOf("fragA", "fragB"), strokes.map { it.id })
+    }
+
+    @Test
+    fun testUndoRedoTranslateStrokes() {
+        val history = StrokeHistoryManager()
+        val s1 = sampleStroke("1", 10f, 20f)
+        val s2 = sampleStroke("2", 50f, 60f)
+
+        var strokes = listOf(
+            s1.copy(points = s1.points.map { it.copy(x = it.x + 15f, y = it.y - 5f) }),
+            s2
+        )
+        history.recordTranslateStrokes(strokeIds = setOf("1"), dx = 15f, dy = -5f)
+
+        strokes = history.undo(strokes)
+        assertEquals(10f, strokes[0].points[0].x, 0.001f)
+        assertEquals(20f, strokes[0].points[0].y, 0.001f)
+
+        strokes = history.redo(strokes)
+        assertEquals(25f, strokes[0].points[0].x, 0.001f)
+        assertEquals(15f, strokes[0].points[0].y, 0.001f)
+    }
 }

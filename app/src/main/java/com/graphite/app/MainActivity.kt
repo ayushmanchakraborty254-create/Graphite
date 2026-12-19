@@ -235,34 +235,48 @@ class MainActivity : ComponentActivity() {
                 val sharedUri by sharedUriToOpen
                 val coroutineScope = rememberCoroutineScope()
                 var isImportingFile by remember { mutableStateOf(false) }
+                var pendingDuplicatePrompt by remember { mutableStateOf<Triple<Uri, ImportDestination, ImportResult.DuplicateFound>?>(null) }
 
                 val activeSharedUri = sharedUri
-                if (activeSharedUri != null) {
+                if (activeSharedUri != null && pendingDuplicatePrompt == null) {
                     ImportDestinationDialog(
                         uri = activeSharedUri,
                         isImporting = isImportingFile,
                         onSelectDestination = { dest ->
                             coroutineScope.launch {
                                 isImportingFile = true
+                                var keepUriForPrompt = false
                                 try {
                                     val result = when (dest) {
                                         ImportDestination.BOOKSHELF -> {
-                                            GraphiteApplication.instance.fileImportManager.importToBookshelf(context, activeSharedUri)
+                                            GraphiteApplication.instance.fileImportManager.importToBookshelf(
+                                                context = context,
+                                                uri = activeSharedUri,
+                                                duplicatePolicy = com.graphite.app.core.importer.DuplicateImportPolicy.PROMPT
+                                            )
                                         }
                                         else -> {
-                                            GraphiteApplication.instance.fileImportManager.importToNotes(context, activeSharedUri)
+                                            GraphiteApplication.instance.fileImportManager.importToNotes(
+                                                context = context,
+                                                uri = activeSharedUri,
+                                                duplicatePolicy = com.graphite.app.core.importer.DuplicateImportPolicy.PROMPT
+                                            )
                                         }
                                     }
                                     when (result) {
                                         is ImportResult.SuccessNotebook -> {
                                             selectedTab = NavigationTab.NOTESHELF
                                             currentDestination = ActiveDestination.CanvasEditor(result.notebook.id)
-                                            Toast.makeText(context, "Saved to Noteshelf", Toast.LENGTH_SHORT).show()
+                                            Toast.makeText(context, result.message, Toast.LENGTH_SHORT).show()
                                         }
                                         is ImportResult.SuccessBook -> {
                                             selectedTab = NavigationTab.BOOKSHELF
                                             currentDestination = ActiveDestination.ReaderView(result.book.id)
-                                            Toast.makeText(context, "Saved to Bookshelf", Toast.LENGTH_SHORT).show()
+                                            Toast.makeText(context, result.message, Toast.LENGTH_SHORT).show()
+                                        }
+                                        is ImportResult.DuplicateFound -> {
+                                            keepUriForPrompt = true
+                                            pendingDuplicatePrompt = Triple(activeSharedUri, dest, result)
                                         }
                                         is ImportResult.Error -> {
                                             Toast.makeText(context, result.message, Toast.LENGTH_LONG).show()
@@ -272,11 +286,80 @@ class MainActivity : ComponentActivity() {
                                     Toast.makeText(context, "Failed to open file: ${e.message}", Toast.LENGTH_LONG).show()
                                 } finally {
                                     isImportingFile = false
-                                    sharedUriToOpen.value = null
+                                    if (!keepUriForPrompt && sharedUriToOpen.value == activeSharedUri) {
+                                        sharedUriToOpen.value = null
+                                    }
                                 }
                             }
                         },
                         onDismiss = {
+                            sharedUriToOpen.value = null
+                        }
+                    )
+                }
+
+                val dupState = pendingDuplicatePrompt
+                if (dupState != null) {
+                    val (dupUri, dupDest, dupInfo) = dupState
+                    com.graphite.app.core.importer.DuplicateFileWarningDialog(
+                        duplicate = dupInfo,
+                        isProcessing = isImportingFile,
+                        onSaveAgain = {
+                            coroutineScope.launch {
+                                isImportingFile = true
+                                try {
+                                    val result = when (dupDest) {
+                                        ImportDestination.BOOKSHELF -> {
+                                            GraphiteApplication.instance.fileImportManager.importToBookshelf(
+                                                context = context,
+                                                uri = dupUri,
+                                                duplicatePolicy = com.graphite.app.core.importer.DuplicateImportPolicy.SAVE_COPY
+                                            )
+                                        }
+                                        else -> {
+                                            GraphiteApplication.instance.fileImportManager.importToNotes(
+                                                context = context,
+                                                uri = dupUri,
+                                                duplicatePolicy = com.graphite.app.core.importer.DuplicateImportPolicy.SAVE_COPY
+                                            )
+                                        }
+                                    }
+                                    when (result) {
+                                        is ImportResult.SuccessNotebook -> {
+                                            selectedTab = NavigationTab.NOTESHELF
+                                            currentDestination = ActiveDestination.CanvasEditor(result.notebook.id)
+                                            Toast.makeText(context, result.message, Toast.LENGTH_SHORT).show()
+                                        }
+                                        is ImportResult.SuccessBook -> {
+                                            selectedTab = NavigationTab.BOOKSHELF
+                                            currentDestination = ActiveDestination.ReaderView(result.book.id)
+                                            Toast.makeText(context, result.message, Toast.LENGTH_SHORT).show()
+                                        }
+                                        is ImportResult.Error -> {
+                                            Toast.makeText(context, result.message, Toast.LENGTH_LONG).show()
+                                        }
+                                        else -> {}
+                                    }
+                                } finally {
+                                    isImportingFile = false
+                                    pendingDuplicatePrompt = null
+                                    sharedUriToOpen.value = null
+                                }
+                            }
+                        },
+                        onOpenExisting = {
+                            if (dupDest == ImportDestination.BOOKSHELF) {
+                                selectedTab = NavigationTab.BOOKSHELF
+                                currentDestination = ActiveDestination.ReaderView(dupInfo.existingId)
+                            } else {
+                                selectedTab = NavigationTab.NOTESHELF
+                                currentDestination = ActiveDestination.CanvasEditor(dupInfo.existingId)
+                            }
+                            pendingDuplicatePrompt = null
+                            sharedUriToOpen.value = null
+                        },
+                        onCancel = {
+                            pendingDuplicatePrompt = null
                             sharedUriToOpen.value = null
                         }
                     )
@@ -485,7 +568,7 @@ class MainActivity : ComponentActivity() {
                                                 // Resizable Vertical Divider
                                                 Box(
                                                     modifier = Modifier
-                                                        .width(18.dp)
+                                                        .width(28.dp)
                                                         .fillMaxHeight()
                                                         .background(androidx.compose.ui.graphics.Color(0xFF141416))
                                                         .pointerInput(totalWidth) {
@@ -597,7 +680,7 @@ class MainActivity : ComponentActivity() {
                                                 Box(
                                                     modifier = Modifier
                                                         .fillMaxWidth()
-                                                        .height(18.dp)
+                                                        .height(28.dp)
                                                         .background(androidx.compose.ui.graphics.Color(0xFF141416))
                                                         .pointerInput(totalHeight) {
                                                             detectDragGestures(
@@ -772,6 +855,15 @@ class MainActivity : ComponentActivity() {
                     @Suppress("DEPRECATION")
                     intent.getParcelableExtra(Intent.EXTRA_STREAM)
                 } ?: intent.data
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val streams = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+                }
+                streams?.firstOrNull() ?: intent.data
             }
             Intent.ACTION_VIEW -> intent.data
             else -> null

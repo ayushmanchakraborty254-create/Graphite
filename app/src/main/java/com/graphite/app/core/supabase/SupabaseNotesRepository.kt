@@ -104,6 +104,14 @@ class SupabaseNotesRepository(
         throw lastException ?: IOException("Failed after $maxAttempts attempts")
     }
 
+    private fun escapeTagField(raw: String): String {
+        return raw.replace("%", "%25").replace(";", "%3B").replace("]", "%5D")
+    }
+
+    private fun unescapeTagField(encoded: String): String {
+        return encoded.replace("%5D", "]").replace("%3B", ";").replace("%25", "%")
+    }
+
     suspend fun fetchNotes(): Result<List<NotebookItem>> = withContext(ioDispatcher) {
         try {
             val session = getAuthenticatedSession()
@@ -114,7 +122,7 @@ class SupabaseNotesRepository(
 
             executeWithRetry { token ->
                 Request.Builder()
-                    .url("$baseUrl/rest/v1/notebooks?select=*")
+                    .url("$baseUrl/rest/v1/notebooks?user_id=eq.$userId&select=*")
                     .header("apikey", publishableKey)
                     .header("Authorization", "Bearer $token")
                     .header("Accept", "application/json")
@@ -162,16 +170,16 @@ class SupabaseNotesRepository(
                                 if (p.startsWith("starred=")) resolvedIsStarred = p.removePrefix("starred=").toBoolean()
                                 if (p.startsWith("bookmark=")) resolvedIsBookmarked = p.removePrefix("bookmark=").toBoolean()
                                 if (p.startsWith("locked=")) resolvedIsLocked = p.removePrefix("locked=").toBoolean()
-                                if (p.startsWith("pwd=")) resolvedPassword = p.removePrefix("pwd=")
+                                if (p.startsWith("pwd=")) resolvedPassword = unescapeTagField(p.removePrefix("pwd="))
                                 if (p.startsWith("updated_millis=")) resolvedUpdatedAtMillis = p.removePrefix("updated_millis=").toLongOrNull()
                                 if (p.startsWith("created_millis=")) resolvedCreatedAtMillis = p.removePrefix("created_millis=").toLongOrNull()
-                                if (p.startsWith("folder_id=")) resolvedFolderId = p.removePrefix("folder_id=")
-                                if (p.startsWith("cov_cat=")) covCat = p.removePrefix("cov_cat=")
+                                if (p.startsWith("folder_id=")) resolvedFolderId = unescapeTagField(p.removePrefix("folder_id="))
+                                if (p.startsWith("cov_cat=")) covCat = unescapeTagField(p.removePrefix("cov_cat="))
                                 if (p.startsWith("cov_col=")) covCol = p.removePrefix("cov_col=").toLongOrNull() ?: 0xFF45A5B5
-                                if (p.startsWith("cov_name=")) covName = p.removePrefix("cov_name=")
+                                if (p.startsWith("cov_name=")) covName = unescapeTagField(p.removePrefix("cov_name="))
                                 if (p.startsWith("cov_band=")) covBand = p.removePrefix("cov_band=").toLongOrNull()
-                                if (p.startsWith("cov_pat=")) covPat = p.removePrefix("cov_pat=")
-                                if (p.startsWith("cov_img=")) covImg = p.removePrefix("cov_img=")
+                                if (p.startsWith("cov_pat=")) covPat = unescapeTagField(p.removePrefix("cov_pat="))
+                                if (p.startsWith("cov_img=")) covImg = unescapeTagField(p.removePrefix("cov_img="))
                             }
                             resolvedCover = com.graphite.app.data.model.NotebookCover(
                                 category = covCat,
@@ -192,13 +200,13 @@ class SupabaseNotesRepository(
                             var vTrans: String? = null
                             var vData = ""
                             for (p in parts) {
-                                if (p.startsWith("id=")) vId = p.removePrefix("id=")
+                                if (p.startsWith("id=")) vId = unescapeTagField(p.removePrefix("id="))
                                 if (p.startsWith("page=")) vPage = p.removePrefix("page=").toIntOrNull() ?: 0
-                                if (p.startsWith("title=")) vTitle = p.removePrefix("title=")
+                                if (p.startsWith("title=")) vTitle = unescapeTagField(p.removePrefix("title="))
                                 if (p.startsWith("dur=")) vDur = p.removePrefix("dur=").toIntOrNull() ?: 1
-                                if (p.startsWith("created=")) vCreated = p.removePrefix("created=")
+                                if (p.startsWith("created=")) vCreated = unescapeTagField(p.removePrefix("created="))
                                 if (p.startsWith("trans=")) {
-                                    val t = p.removePrefix("trans=")
+                                    val t = unescapeTagField(p.removePrefix("trans="))
                                     if (t.isNotBlank()) vTrans = t
                                 }
                                 if (p.startsWith("data=")) vData = p.removePrefix("data=")
@@ -232,8 +240,8 @@ class SupabaseNotesRepository(
                             val content = line.removePrefix("[GRAPHITE_DOC:").removeSuffix("]")
                             val parts = content.split(';')
                             for (p in parts) {
-                                if (p.startsWith("mime=")) resolvedMimeType = p.removePrefix("mime=")
-                                if (p.startsWith("name=")) resolvedFileName = p.removePrefix("name=")
+                                if (p.startsWith("mime=")) resolvedMimeType = unescapeTagField(p.removePrefix("mime="))
+                                if (p.startsWith("name=")) resolvedFileName = unescapeTagField(p.removePrefix("name="))
                                 if (p.startsWith("pages=")) resolvedPageCount = p.removePrefix("pages=").toIntOrNull() ?: 1
                             }
                         } else if (line.startsWith("[GRAPHITE_DATA:") && context != null) {
@@ -295,7 +303,7 @@ class SupabaseNotesRepository(
                         title = dto.title,
                         folderId = (resolvedFolderId ?: dto.folderId).let { if (it.isBlank() || it.equals("my_notes", ignoreCase = true)) "unfiled" else it },
                         updatedAtFormatted = dto.updatedAt ?: "Synced",
-                        updatedAtMillis = if (finalUpdatedAtMillis > 0) finalUpdatedAtMillis else System.currentTimeMillis(),
+                        updatedAtMillis = finalUpdatedAtMillis,
                         createdAtMillis = finalCreatedAtMillis,
                         paperStyle = try {
                             PaperStyle.valueOf(dto.paperStyle)
@@ -349,14 +357,14 @@ class SupabaseNotesRepository(
                 metaParts.add("locked=${notebook.isLocked}")
                 metaParts.add("updated_millis=${notebook.updatedAtMillis}")
                 metaParts.add("created_millis=${notebook.createdAtMillis}")
-                metaParts.add("folder_id=${notebook.folderId}")
-                if (!notebook.password.isNullOrBlank()) metaParts.add("pwd=${notebook.password}")
-                metaParts.add("cov_cat=${notebook.cover.category}")
+                metaParts.add("folder_id=${escapeTagField(notebook.folderId)}")
+                if (!notebook.password.isNullOrBlank()) metaParts.add("pwd=${escapeTagField(notebook.password)}")
+                metaParts.add("cov_cat=${escapeTagField(notebook.cover.category)}")
                 metaParts.add("cov_col=${notebook.cover.colorHex}")
-                metaParts.add("cov_name=${notebook.cover.name}")
+                metaParts.add("cov_name=${escapeTagField(notebook.cover.name)}")
                 notebook.cover.bandColorHex?.let { metaParts.add("cov_band=$it") }
-                notebook.cover.patternType?.let { metaParts.add("cov_pat=$it") }
-                notebook.cover.customImageUri?.let { metaParts.add("cov_img=$it") }
+                notebook.cover.patternType?.let { metaParts.add("cov_pat=${escapeTagField(it)}") }
+                notebook.cover.customImageUri?.let { metaParts.add("cov_img=${escapeTagField(it)}") }
                 val metaHeader = "[GRAPHITE_META:${metaParts.joinToString(";")}]"
 
                 val existingCleanPreview = notebook.previewLines.filter {
@@ -365,29 +373,31 @@ class SupabaseNotesRepository(
 
                 val effectivePreviewLines = mutableListOf(metaHeader)
 
-                // Embed voice notes
-                notebook.voiceNotes.forEach { clip ->
-                    val f = File(clip.filePath)
-                    val base64 = if (f.exists() && f.length() in 1..(6 * 1024 * 1024)) {
-                        try {
-                            android.util.Base64.encodeToString(f.readBytes(), android.util.Base64.NO_WRAP)
-                        } catch (_: Exception) { "" }
-                    } else ""
-                    val vLine = "[GRAPHITE_VOICE:id=${clip.id};page=${clip.pageIndex};title=${clip.title};dur=${clip.durationSeconds};created=${clip.createdAtFormatted};trans=${clip.transcription ?: ""};data=$base64]"
-                    effectivePreviewLines.add(vLine)
-                }
+                // Embed voice notes (skip heavy binaries for deleted tombstones)
+                if (!notebook.isDeleted) {
+                    notebook.voiceNotes.forEach { clip ->
+                        val f = File(clip.filePath)
+                        val base64 = if (f.exists() && f.length() in 1..(6 * 1024 * 1024)) {
+                            try {
+                                android.util.Base64.encodeToString(f.readBytes(), android.util.Base64.NO_WRAP)
+                            } catch (_: Exception) { "" }
+                        } else ""
+                        val vLine = "[GRAPHITE_VOICE:id=${escapeTagField(clip.id)};page=${clip.pageIndex};title=${escapeTagField(clip.title)};dur=${clip.durationSeconds};created=${escapeTagField(clip.createdAtFormatted)};trans=${escapeTagField(clip.transcription ?: "")};data=$base64]"
+                        effectivePreviewLines.add(vLine)
+                    }
 
-                if (notebook.mimeType != null) {
-                    val f = notebook.filePath?.let { File(it) }
-                    val namePart = if (f != null) ";name=${notebook.originalFileName ?: f.name}" else ""
-                    val fileMetaHeader = "[GRAPHITE_DOC:mime=${notebook.mimeType}$namePart;pages=${notebook.pageCount}]"
-                    effectivePreviewLines.add(fileMetaHeader)
-                    // If file exists and size is <= 8MB, embed Base64 so second device materializes file
-                    if (f != null && f.exists() && f.length() in 1..(8 * 1024 * 1024)) {
-                        try {
-                            val b64 = android.util.Base64.encodeToString(f.readBytes(), android.util.Base64.NO_WRAP)
-                            effectivePreviewLines.add("[GRAPHITE_DATA:$b64]")
-                        } catch (_: Exception) {}
+                    if (notebook.mimeType != null) {
+                        val f = notebook.filePath?.let { File(it) }
+                        val namePart = if (f != null) ";name=${escapeTagField(notebook.originalFileName ?: f.name)}" else ""
+                        val fileMetaHeader = "[GRAPHITE_DOC:mime=${escapeTagField(notebook.mimeType)}$namePart;pages=${notebook.pageCount}]"
+                        effectivePreviewLines.add(fileMetaHeader)
+                        // If file exists and size is <= 8MB, embed Base64 so second device materializes file
+                        if (f != null && f.exists() && f.length() in 1..(8 * 1024 * 1024)) {
+                            try {
+                                val b64 = android.util.Base64.encodeToString(f.readBytes(), android.util.Base64.NO_WRAP)
+                                effectivePreviewLines.add("[GRAPHITE_DATA:$b64]")
+                            } catch (_: Exception) {}
+                        }
                     }
                 }
 
@@ -400,7 +410,7 @@ class SupabaseNotesRepository(
                     folderId = notebook.folderId,
                     paperStyle = notebook.paperStyle.name,
                     previewLines = effectivePreviewLines,
-                    strokesJson = InkSerialization.serializeStrokes(notebook.initialStrokes),
+                    strokesJson = if (notebook.isDeleted) "[]" else InkSerialization.serializeStrokes(notebook.initialStrokes),
                     updatedAt = notebook.updatedAtFormatted,
                     updatedAtMillis = notebook.updatedAtMillis,
                     isDeleted = notebook.isDeleted,
@@ -408,12 +418,13 @@ class SupabaseNotesRepository(
                 )
             }
 
-            val chunks = dtoList.chunked(50)
+            // Use small chunks (5 notes) to avoid HTTP 413 / OOM when embedding Base64 PDFs or voice notes
+            val chunks = dtoList.chunked(5)
             for (chunk in chunks) {
                 val payload = json.encodeToString(chunk)
                 executeWithRetry { token ->
                     Request.Builder()
-                        .url("$baseUrl/rest/v1/notebooks")
+                        .url("$baseUrl/rest/v1/notebooks?on_conflict=id")
                         .header("apikey", publishableKey)
                         .header("Authorization", "Bearer $token")
                         .header("Content-Type", "application/json")
@@ -490,6 +501,7 @@ class SupabaseNotesRepository(
                     if (!response.isSuccessful && response.code != 404) {
                         val body = response.body?.string() ?: ""
                         android.util.Log.e("SupabaseNotesRepository", "HTTP ${response.code} upserting delete tombstone: $body")
+                        return@withContext Result.failure(IOException("HTTP ${response.code} upserting delete tombstone: $body"))
                     }
                 }
             }
@@ -530,6 +542,7 @@ class SupabaseNotesRepository(
                 if (!response.isSuccessful && response.code != 404) {
                     val body = response.body?.string() ?: ""
                     android.util.Log.e("SupabaseNotesRepository", "HTTP ${response.code} upserting delete tombstones: $body")
+                    return@withContext Result.failure(IOException("HTTP ${response.code} upserting delete tombstones: $body"))
                 }
             }
             Result.success(Unit)

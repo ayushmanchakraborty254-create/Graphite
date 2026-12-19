@@ -48,11 +48,20 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import android.util.LruCache
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.graphite.app.GraphiteApplication
@@ -65,10 +74,14 @@ import com.graphite.app.core.theme.GraphiteSurfaceVariant
 import com.graphite.app.data.model.BookCoverType
 import com.graphite.app.data.repository.GraphiteRepository
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 @Composable
 fun ReaderViewScreen(
@@ -93,32 +106,40 @@ fun ReaderViewScreen(
     }
 
     val ext = book.filePath?.substringAfterLast('.', "")?.lowercase() ?: ""
-    val isPdf = (book.filePath != null && ext == "pdf") || book.mimeType.contains("pdf", ignoreCase = true) || !book.driveFileId.isNullOrBlank()
     val isPptx = ext in listOf("pptx", "ppt") || book.coverType == BookCoverType.CE_PPT || book.mimeType.contains("presentation", ignoreCase = true)
     val isDocx = ext in listOf("docx", "doc") || book.mimeType.contains("word", ignoreCase = true)
     val isXlsx = ext in listOf("xlsx", "xls", "csv") || book.mimeType.contains("spreadsheet", ignoreCase = true) || book.mimeType.contains("sheet", ignoreCase = true)
+    val isPdf = (book.filePath != null && ext == "pdf") || book.mimeType.contains("pdf", ignoreCase = true) || (!isPptx && !isDocx && !isXlsx && !book.driveFileId.isNullOrBlank())
 
     var resolvedFilePath by remember(book.id) { mutableStateOf(book.filePath) }
-    var isStreamingDriveFile by remember { mutableStateOf(false) }
-    var streamingDriveError by remember { mutableStateOf<String?>(null) }
-    var streamRetryTrigger by remember { mutableIntStateOf(0) }
+    var isStreamingDriveFile by remember(book.id) { mutableStateOf(false) }
+    var streamingDriveError by remember(book.id) { mutableStateOf<String?>(null) }
+    var streamRetryTrigger by remember(book.id) { mutableIntStateOf(0) }
 
-    var currentProgress by remember { mutableFloatStateOf((book.progressPercent).toFloat()) }
-    var fontSize by remember { mutableFloatStateOf(16f) }
-    var showFontDialog by remember { mutableStateOf(false) }
-    var isBookmarked by remember { mutableStateOf(book.isBookmarked) }
-    var isFullscreen by remember(isPdf) { mutableStateOf(isPdf) }
-    var showPagePill by remember { mutableStateOf(true) }
+    var currentProgress by remember(book.id) { mutableFloatStateOf((book.progressPercent).toFloat()) }
+    var fontSize by remember(book.id) { mutableFloatStateOf(16f) }
+    var showFontDialog by remember(book.id) { mutableStateOf(false) }
+    var isBookmarked by remember(book.id) { mutableStateOf(book.isBookmarked) }
+    var isFullscreen by remember(book.id, isPdf) { mutableStateOf(isPdf) }
+    var showPagePill by remember(book.id) { mutableStateOf(true) }
 
-    var pdfTotalPages by remember { mutableIntStateOf(book.totalChapters) }
-    var pdfCurrentPage by remember { mutableIntStateOf(0) }
+    val pagePrefs = remember { context.getSharedPreferences("graphite_reader_page", Context.MODE_PRIVATE) }
+    var pdfTotalPages by remember(book.id) { mutableIntStateOf(maxOf(1, book.totalChapters)) }
+    val restoredInitialPage = remember(book.id) {
+        val saved = pagePrefs.getInt("book_page_${book.id}", -1)
+        if (saved >= 0) saved else {
+            val pct = book.progressPercent.coerceIn(0, 100)
+            if (pct > 0 && book.totalChapters > 1) ((pct * book.totalChapters) / 100 - 1).coerceAtLeast(0) else 0
+        }
+    }
+    var pdfCurrentPage by remember(book.id) { mutableIntStateOf(restoredInitialPage) }
 
     // Parse presentation slides if PPTX
-    var pptxSlides by remember { mutableStateOf<List<SlideContent>>(emptyList()) }
-    var pptxCurrentSlide by remember { mutableIntStateOf(0) }
+    var pptxSlides by remember(book.id) { mutableStateOf<List<SlideContent>>(emptyList()) }
+    var pptxCurrentSlide by remember(book.id) { mutableIntStateOf(0) }
 
-    var parsedDoc by remember { mutableStateOf<ParsedDocument?>(null) }
-    var isLoadingDoc by remember { mutableStateOf(false) }
+    var parsedDoc by remember(book.id) { mutableStateOf<ParsedDocument?>(null) }
+    var isLoadingDoc by remember(book.id) { mutableStateOf(false) }
 
     // Auto-disappear floating page indicator pill after 1.2s for non-PDF
     LaunchedEffect(pdfCurrentPage, pptxCurrentSlide, isFullscreen) {
@@ -134,7 +155,8 @@ fun ReaderViewScreen(
         if (!book.filePath.isNullOrBlank()) {
             resolvedFilePath = book.filePath
         } else if (!book.driveFileId.isNullOrBlank()) {
-            val cachedFile = File(context.cacheDir, "stream_${book.driveFileId}.pdf")
+            val streamExt = ext.ifBlank { "pdf" }
+            val cachedFile = File(context.cacheDir, "stream_${book.driveFileId}.$streamExt")
             if (cachedFile.exists() && cachedFile.length() > 0) {
                 resolvedFilePath = cachedFile.absolutePath
             } else {
@@ -157,7 +179,7 @@ fun ReaderViewScreen(
                                 isStreamingDriveFile = false
                             }
                         }
-                    } catch (e: Exception) {
+                    } catch (e: Throwable) {
                         withContext(Dispatchers.Main) {
                             streamingDriveError = e.message ?: "Streaming error"
                             isStreamingDriveFile = false
@@ -168,11 +190,13 @@ fun ReaderViewScreen(
         }
     }
 
-    LaunchedEffect(resolvedFilePath) {
+    // Parse non-PDF office documents cleanly without double-opening or OOM-reading entire PDFs
+    LaunchedEffect(resolvedFilePath, isPdf) {
+        if (isPdf) return@LaunchedEffect
         val currentPath = resolvedFilePath
         if (!currentPath.isNullOrBlank()) {
             val file = File(currentPath)
-            if (file.exists()) {
+            if (file.exists() && file.length() <= 30L * 1024L * 1024L) {
                 isLoadingDoc = true
                 withContext(Dispatchers.IO) {
                     try {
@@ -188,7 +212,7 @@ fun ReaderViewScreen(
                             }
                             isLoadingDoc = false
                         }
-                    } catch (_: Exception) {
+                    } catch (_: Throwable) {
                         withContext(Dispatchers.Main) {
                             isLoadingDoc = false
                         }
@@ -287,29 +311,22 @@ fun ReaderViewScreen(
                 isPdf && resolvedFilePath != null -> {
                     PdfDocumentViewer(
                         filePath = resolvedFilePath!!,
-                        currentPageIndex = pdfCurrentPage,
+                        initialPageIndex = restoredInitialPage,
                         totalPages = maxOf(1, pdfTotalPages),
                         onTotalPagesLoaded = { count ->
                             pdfTotalPages = maxOf(1, count)
                         },
-                        onNextPage = {
-                            if (pdfCurrentPage < pdfTotalPages - 1) {
-                                pdfCurrentPage++
-                                val progress = ((pdfCurrentPage + 1) * 100 / pdfTotalPages)
-                                GraphiteRepository.updateBookProgress(book.id, progress)
-                            }
-                        },
-                        onPreviousPage = {
-                            if (pdfCurrentPage > 0) {
-                                pdfCurrentPage--
-                                val progress = ((pdfCurrentPage + 1) * 100 / pdfTotalPages)
+                        onCurrentPageChanged = { newPage ->
+                            if (pdfCurrentPage != newPage) {
+                                pdfCurrentPage = newPage
+                                pagePrefs.edit().putInt("book_page_${book.id}", newPage).apply()
+                                val progress = ((newPage + 1) * 100 / maxOf(1, pdfTotalPages))
                                 GraphiteRepository.updateBookProgress(book.id, progress)
                             }
                         },
                         onToggleFullscreen = {
                             isFullscreen = !isFullscreen
                         },
-                        onUserInteraction = {},
                         modifier = Modifier.fillMaxSize()
                     )
 
@@ -374,7 +391,7 @@ fun ReaderViewScreen(
                                 GraphiteRepository.updateBookProgress(book.id, progress)
                             }
                         },
-                        documentFile = book.filePath?.let { File(it) },
+                        documentFile = resolvedFilePath?.let { File(it) },
                         mimeType = book.mimeType,
                         modifier = Modifier
                             .fillMaxSize()
@@ -396,7 +413,7 @@ fun ReaderViewScreen(
                         paragraphs = docParagraphs,
                         fontSize = fontSize,
                         onFontSizeChange = { fontSize = it },
-                        documentFile = book.filePath?.let { File(it) },
+                        documentFile = resolvedFilePath?.let { File(it) },
                         mimeType = book.mimeType,
                         modifier = Modifier
                             .fillMaxSize()
@@ -407,7 +424,7 @@ fun ReaderViewScreen(
                     XlsxSpreadsheetViewer(
                         title = book.title,
                         content = parsedDoc?.extractedText?.ifBlank { null } ?: book.content,
-                        documentFile = book.filePath?.let { File(it) },
+                        documentFile = resolvedFilePath?.let { File(it) },
                         mimeType = book.mimeType,
                         modifier = Modifier
                             .fillMaxSize()
@@ -495,31 +512,51 @@ fun ReaderViewScreen(
 }
 
 /**
- * Native PDF renderer utilizing Android's PdfRenderer API for Moto Pad 60 Pro tablet viewing
- * with high-fidelity pinch-to-zoom, pan, edge-tap navigation, and smooth 3D page curl transition.
+ * Continuous, silky-smooth vertical scrolling PDF reader using Android's PdfRenderer with
+ * per-page exact aspect ratio fitting, background page prefetching (zero spinner flashes),
+ * LRU bitmap caching, and tightly bounded pinch-to-zoom + 2D pan.
  */
 @Composable
 private fun PdfDocumentViewer(
     filePath: String,
-    currentPageIndex: Int,
+    initialPageIndex: Int,
     totalPages: Int,
     onTotalPagesLoaded: (Int) -> Unit,
-    onNextPage: () -> Unit,
-    onPreviousPage: () -> Unit,
+    onCurrentPageChanged: (Int) -> Unit,
     onToggleFullscreen: () -> Unit,
-    onUserInteraction: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val file = remember(filePath) { File(filePath) }
-    var bitmap by remember { mutableStateOf<Bitmap?>(null) }
-    var renderError by remember { mutableStateOf<String?>(null) }
-    var isLoading by remember { mutableStateOf(true) }
+    val pageBitmaps = remember(filePath) { mutableStateMapOf<Int, Bitmap>() }
+    val pageAspectRatios = remember(filePath) { mutableStateMapOf<Int, Float>() }
+    var actualPageCount by remember(filePath) { mutableIntStateOf(maxOf(1, totalPages)) }
+    var renderError by remember(filePath) { mutableStateOf<String?>(null) }
+    var isInitialized by remember(filePath) { mutableStateOf(false) }
 
-    // Zoom & Pan state
-    var zoomScale by remember { mutableFloatStateOf(1f) }
-    var panOffset by remember { mutableStateOf(Offset.Zero) }
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = initialPageIndex.coerceAtLeast(0)
+    )
+    var hasScrolledToInitial by remember(filePath) { mutableStateOf(false) }
+
+    val currentVisiblePage by remember {
+        derivedStateOf {
+            listState.firstVisibleItemIndex.coerceIn(0, maxOf(0, actualPageCount - 1))
+        }
+    }
+
+    LaunchedEffect(currentVisiblePage, isInitialized) {
+        if (isInitialized) {
+            onCurrentPageChanged(currentVisiblePage)
+        }
+    }
+
+    var zoomScale by remember(filePath) { mutableFloatStateOf(1f) }
+    var panX by remember(filePath) { mutableFloatStateOf(0f) }
 
     val context = LocalContext.current
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+
     var currentTime by remember {
         mutableStateOf(SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date()))
     }
@@ -535,252 +572,350 @@ private fun PdfDocumentViewer(
         }
     }
 
-    var totalDragX by remember { mutableFloatStateOf(0f) }
-
-    LaunchedEffect(currentPageIndex) {
-        zoomScale = 1f
-        panOffset = Offset.Zero
-    }
-
-    LaunchedEffect(filePath, currentPageIndex) {
-        isLoading = true
+    // Load page count and natural aspect ratios once on IO
+    LaunchedEffect(filePath) {
         renderError = null
         withContext(Dispatchers.IO) {
             try {
                 if (!file.exists()) {
                     withContext(Dispatchers.Main) {
                         renderError = "File not found: ${file.name}"
-                        isLoading = false
                     }
                     return@withContext
                 }
-
+                val ratios = mutableMapOf<Int, Float>()
+                val count: Int
                 ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
                     PdfRenderer(pfd).use { renderer ->
-                        val count = renderer.pageCount
-                        withContext(Dispatchers.Main) {
-                            onTotalPagesLoaded(count)
-                        }
-
-                        if (currentPageIndex in 0 until count) {
-                            val bmp = renderer.openPage(currentPageIndex).use { page ->
-                                val targetScale = (2000f / page.width.toFloat()).coerceIn(2.2f, 3.2f)
-                                val width = (page.width * targetScale).toInt().coerceAtLeast(1)
-                                val height = (page.height * targetScale).toInt().coerceAtLeast(1)
-                                val outBmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-                                val canvas = Canvas(outBmp)
-                                canvas.drawColor(android.graphics.Color.WHITE)
-                                val matrix = Matrix().apply {
-                                    postScale(targetScale, targetScale)
-                                }
-                                page.render(outBmp, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
-                                outBmp
-                            }
-
-                            withContext(Dispatchers.Main) {
-                                bitmap = bmp
-                                isLoading = false
-                            }
-                        } else {
-                            withContext(Dispatchers.Main) {
-                                isLoading = false
+                        count = renderer.pageCount
+                        for (i in 0 until count) {
+                            if (!isActive) break
+                            renderer.openPage(i).use { p ->
+                                val w = p.width.coerceAtLeast(1).toFloat()
+                                val h = p.height.coerceAtLeast(1).toFloat()
+                                ratios[i] = (h / w).coerceIn(0.35f, 3.0f)
                             }
                         }
+                    }
+                }
+                withContext(Dispatchers.Main) {
+                    actualPageCount = maxOf(1, count)
+                    pageAspectRatios.putAll(ratios)
+                    onTotalPagesLoaded(actualPageCount)
+                    isInitialized = true
+                    if (!hasScrolledToInitial && initialPageIndex in 1 until actualPageCount) {
+                        listState.scrollToItem(initialPageIndex)
+                        hasScrolledToInitial = true
                     }
                 }
             } catch (e: Throwable) {
                 withContext(Dispatchers.Main) {
-                    renderError = "Failed to render PDF page: ${e.message}"
-                    isLoading = false
+                    renderError = "Failed to open PDF: ${e.message}"
                 }
             }
         }
     }
 
-    DisposableEffect(filePath) {
-        onDispose {
-            bitmap = null
+    // Background prefetch window around visible pages so scrolling never shows blanks/flashes
+    LaunchedEffect(filePath, currentVisiblePage, actualPageCount, isInitialized) {
+        if (!isInitialized) return@LaunchedEffect
+        val targetPages = ((currentVisiblePage - 2).coerceAtLeast(0)..(currentVisiblePage + 3).coerceAtMost(actualPageCount - 1)).toList()
+        val missing = targetPages.filter { it !in pageBitmaps }
+        if (missing.isNotEmpty()) {
+            withContext(Dispatchers.IO) {
+                try {
+                    if (!file.exists()) return@withContext
+                    ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                        PdfRenderer(pfd).use { renderer ->
+                            for (pageIdx in missing) {
+                                if (!isActive) break
+                                if (pageIdx !in 0 until renderer.pageCount) continue
+                                val bmp = renderer.openPage(pageIdx).use { page ->
+                                    // Fit smoothly within GPU texture caps (max 2200px wide/tall)
+                                    val maxPageDim = maxOf(page.width, page.height).coerceAtLeast(1).toFloat()
+                                    val scale = (2000f / maxPageDim).coerceIn(0.5f, 2.5f)
+                                    val w = (page.width * scale).roundToInt().coerceAtLeast(1)
+                                    val h = (page.height * scale).roundToInt().coerceAtLeast(1)
+                                    val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                                    val canvas = Canvas(out)
+                                    canvas.drawColor(android.graphics.Color.WHITE)
+                                    val m = Matrix().apply { postScale(scale, scale) }
+                                    page.render(out, null, m, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+                                    out
+                                }
+                                withContext(Dispatchers.Main) {
+                                    pageBitmaps[pageIdx] = bmp
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {}
+            }
         }
+        // Safely evict far pages without manual recycle (Android Compose Image draws asynchronously)
+        val keysToEvict = pageBitmaps.keys.filter { abs(it - currentVisiblePage) > 6 }
+        keysToEvict.forEach { pageBitmaps.remove(it) }
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
-            .background(Color(0xFF0D0D0D))
-            .pointerInput(Unit) {
-                detectTransformGestures { _, pan, zoom, _ ->
-                    onUserInteraction()
-                    val newZoom = (zoomScale * zoom).coerceIn(1f, 4f)
-                    zoomScale = newZoom
-                    if (newZoom > 1.02f) {
-                        val maxPanX = ((size.width * (newZoom - 1f)) / 2f) + maxOf(160f, size.width * 0.40f)
-                        val maxPanY = ((size.height * (newZoom - 1f)) / 2f) + maxOf(160f, size.height * 0.40f)
-                        panOffset = Offset(
-                            (panOffset.x + pan.x).coerceIn(-maxPanX, maxPanX),
-                            (panOffset.y + pan.y).coerceIn(-maxPanY, maxPanY)
-                        )
-                    } else {
-                        panOffset = Offset.Zero
-                    }
-                }
-            }
-            .pointerInput(zoomScale, currentPageIndex, totalPages) {
-                detectTapGestures(
-                    onDoubleTap = {
-                        onUserInteraction()
-                        if (zoomScale > 1.05f) {
-                            zoomScale = 1f
-                            panOffset = Offset.Zero
-                        } else {
-                            zoomScale = 2.2f
-                        }
-                    },
-                    onTap = { tapOffset ->
-                        onUserInteraction()
-                        if (zoomScale <= 1.05f) {
-                            val w = size.width
-                            if (tapOffset.x < w * 0.20f) {
-                                if (currentPageIndex > 0) {
-                                    onPreviousPage()
+            .background(Color(0xFF0E0F12))
+            .clipToBounds()
+    ) {
+        val viewportWidthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
+        val basePageWidthDp = (maxWidth - 20.dp).coerceAtLeast(280.dp)
+        val basePageWidthPx = with(density) { basePageWidthDp.toPx() }
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(basePageWidthPx, viewportWidthPx) {
+                    var flingJob: Job? = null
+                    awaitEachGesture {
+                        var lastCenter: Offset? = null
+                        var lastDist: Float? = null
+                        var scrollVelY = 0f
+                        var lastTimeMs = 0L
+                        var movedDist = 0f
+                        var isPinching = false
+
+                        do {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            val pressed = event.changes.filter { it.pressed }
+                            if (pressed.isNotEmpty()) {
+                                flingJob?.cancel()
+                                flingJob = null
+                            }
+
+                            val now = System.currentTimeMillis()
+                            if (pressed.size >= 2) {
+                                val p0 = pressed[0].position
+                                val p1 = pressed[1].position
+                                val center = (p0 + p1) / 2f
+                                val dist = (p0 - p1).getDistance()
+
+                                if (lastCenter != null && lastDist != null && lastDist > 20f && dist > 20f) {
+                                    val rawFactor = (dist / lastDist).coerceIn(0.82f, 1.22f)
+                                    val spanDelta = abs(dist - lastDist)
+                                    if (spanDelta > 3f || isPinching) {
+                                        isPinching = true
+                                        zoomScale = (zoomScale * rawFactor).coerceIn(1.0f, 3.8f)
+                                        if (zoomScale <= 1.01f) {
+                                            zoomScale = 1f
+                                            panX = 0f
+                                        }
+                                    }
+
+                                    val dy = center.y - lastCenter.y
+                                    val dx = center.x - lastCenter.x
+                                    if (abs(dy) > 0.3f) {
+                                        listState.dispatchRawDelta(-dy)
+                                    }
+                                    if (zoomScale > 1.01f && abs(dx) > 0.1f) {
+                                        val maxPan = (((basePageWidthPx * zoomScale) - viewportWidthPx) / 2f).coerceAtLeast(0f)
+                                        panX = (panX + dx).coerceIn(-maxPan, maxPan)
+                                    }
+                                    movedDist += abs(dy) + abs(dx) + spanDelta
                                 }
-                            } else if (tapOffset.x > w * 0.80f) {
-                                if (currentPageIndex < totalPages - 1) {
-                                    onNextPage()
+
+                                lastCenter = center
+                                lastDist = dist
+                                lastTimeMs = now
+                                pressed.forEach { it.consume() }
+                            } else if (pressed.size == 1 && !isPinching) {
+                                val cur = pressed[0].position
+                                if (lastCenter != null) {
+                                    val dx = cur.x - lastCenter.x
+                                    val dy = cur.y - lastCenter.y
+                                    movedDist += abs(dx) + abs(dy)
+                                    if (movedDist > 8f) {
+                                        if (abs(dy) > 0.1f) {
+                                            listState.dispatchRawDelta(-dy)
+                                            val dt = (now - lastTimeMs).coerceIn(1L, 80L)
+                                            val instV = (-dy / dt.toFloat()) * 1000f
+                                            scrollVelY = scrollVelY * 0.6f + instV * 0.4f
+                                        }
+                                        if (zoomScale > 1.01f && abs(dx) > 0.1f) {
+                                            val maxPan = (((basePageWidthPx * zoomScale) - viewportWidthPx) / 2f).coerceAtLeast(0f)
+                                            panX = (panX + dx).coerceIn(-maxPan, maxPan)
+                                        }
+                                    }
+                                }
+                                lastCenter = cur
+                                lastDist = null
+                                lastTimeMs = now
+                                if (movedDist > 8f) {
+                                    pressed[0].consume()
                                 }
                             } else {
-                                onToggleFullscreen()
+                                if (!isPinching && abs(scrollVelY) > 120f) {
+                                    val initialV = scrollVelY.coerceIn(-12000f, 12000f)
+                                    flingJob = scope.launch {
+                                        var consumed = 0f
+                                        val anim = androidx.compose.animation.core.Animatable(0f)
+                                        try {
+                                            anim.animateDecay(
+                                                initialVelocity = initialV,
+                                                animationSpec = androidx.compose.animation.core.exponentialDecay(
+                                                    frictionMultiplier = 0.8f
+                                                )
+                                            ) {
+                                                val delta = value - consumed
+                                                listState.dispatchRawDelta(delta)
+                                                consumed = value
+                                            }
+                                        } catch (_: Exception) {}
+                                    }
+                                }
+                                lastCenter = null
+                                lastDist = null
+                                scrollVelY = 0f
+                                isPinching = false
                             }
-                        } else {
-                            onToggleFullscreen()
-                        }
+                        } while (pressed.isNotEmpty())
                     }
-                )
-            }
-            .pointerInput(zoomScale, currentPageIndex, totalPages) {
-                if (zoomScale <= 1.05f) {
-                    detectHorizontalDragGestures(
-                        onDragStart = {
-                            totalDragX = 0f
-                            onUserInteraction()
-                        },
-                        onHorizontalDrag = { _, dragAmount ->
-                            totalDragX += dragAmount
-                        },
-                        onDragEnd = {
-                            if (totalDragX < -60f && currentPageIndex < totalPages - 1) {
-                                onNextPage()
-                            } else if (totalDragX > 60f && currentPageIndex > 0) {
-                                onPreviousPage()
+                }
+                .pointerInput(Unit) {
+                    detectTapGestures(
+                        onTap = { onToggleFullscreen() },
+                        onDoubleTap = {
+                            if (zoomScale > 1.05f) {
+                                zoomScale = 1f
+                                panX = 0f
+                            } else {
+                                zoomScale = 2.0f
                             }
-                            totalDragX = 0f
-                        },
-                        onDragCancel = {
-                            totalDragX = 0f
                         }
                     )
-                } else {
-                    detectDragGestures { change, dragAmount ->
-                        change.consume()
-                        onUserInteraction()
-                        val maxPanX = ((size.width * (zoomScale - 1f)) / 2f) + maxOf(160f, size.width * 0.40f)
-                        val maxPanY = ((size.height * (zoomScale - 1f)) / 2f) + maxOf(160f, size.height * 0.40f)
-                        panOffset = Offset(
-                            (panOffset.x + dragAmount.x).coerceIn(-maxPanX, maxPanX),
-                            (panOffset.y + dragAmount.y).coerceIn(-maxPanY, maxPanY)
+                }
+        ) {
+            if (renderError != null) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF1E1E1E)),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.align(Alignment.Center).padding(24.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ErrorOutline,
+                            contentDescription = null,
+                            tint = Color(0xFFFF5252),
+                            modifier = Modifier.size(32.dp)
+                        )
+                        Text(
+                            text = "PDF Render Error",
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp
+                        )
+                        Text(
+                            text = renderError!!,
+                            color = Color.LightGray,
+                            fontSize = 12.sp
                         )
                     }
                 }
-            },
-        contentAlignment = Alignment.Center
-    ) {
-        if (isLoading) {
-            CircularProgressIndicator(
-                color = GraphiteOrange,
-                modifier = Modifier.size(36.dp),
-                strokeWidth = 3.dp
-            )
-        } else if (renderError != null) {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF1E1E1E)),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.padding(24.dp)
-            ) {
-                Column(
-                    modifier = Modifier.padding(20.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.ErrorOutline,
-                        contentDescription = null,
-                        tint = Color(0xFFFF5252),
-                        modifier = Modifier.size(32.dp)
-                    )
-                    Text(
-                        text = "PDF Render Error",
-                        color = Color.White,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 15.sp
-                    )
-                    Text(
-                        text = renderError!!,
-                        color = Color.LightGray,
-                        fontSize = 12.sp
-                    )
-                }
-            }
-        } else {
-            bitmap?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 }?.let { bmp ->
-                Box(
+            } else {
+                LazyColumn(
+                    state = listState,
+                    userScrollEnabled = false,
                     modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    contentPadding = PaddingValues(top = 56.dp, bottom = 52.dp)
                 ) {
-                    Image(
-                        bitmap = bmp.asImageBitmap(),
-                        contentDescription = "PDF Page ${currentPageIndex + 1}",
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer {
-                                scaleX = zoomScale
-                                scaleY = zoomScale
-                                translationX = panOffset.x
-                                translationY = panOffset.y
+                    items(count = actualPageCount, key = { it }) { pageIdx ->
+                        val ratio = pageAspectRatios[pageIdx] ?: 1.414f
+                        val scaledWidthDp = basePageWidthDp * zoomScale
+                        val scaledHeightDp = scaledWidthDp * ratio
+                        val bmp = pageBitmaps[pageIdx]?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 }
+
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .wrapContentWidth(align = Alignment.CenterHorizontally, unbounded = true),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Card(
+                                modifier = Modifier
+                                    .offset { IntOffset(panX.roundToInt(), 0) }
+                                    .requiredWidth(scaledWidthDp)
+                                    .height(scaledHeightDp)
+                                    .shadow(4.dp, RoundedCornerShape(4.dp)),
+                                shape = RoundedCornerShape(4.dp),
+                                colors = CardDefaults.cardColors(containerColor = Color.White)
+                            ) {
+                                if (bmp != null) {
+                                    Image(
+                                        bitmap = bmp.asImageBitmap(),
+                                        contentDescription = "PDF Page ${pageIdx + 1}",
+                                        contentScale = ContentScale.FillBounds,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                } else {
+                                    Box(
+                                        modifier = Modifier.fillMaxSize().background(Color(0xFFF6F6F8)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        CircularProgressIndicator(
+                                            color = GraphiteOrange,
+                                            modifier = Modifier.size(28.dp),
+                                            strokeWidth = 2.5.dp
+                                        )
+                                    }
+                                }
                             }
+                        }
+                    }
+                }
+            }
+
+            // Sleek bottom status pill bar respecting navigation bar insets without obscuring text
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = Color(0xAA0D0D10)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = currentTime,
+                            color = Color(0xFFCCCCCC),
+                            fontSize = 11.sp
+                        )
+                        BatteryPillIcon(level = batteryLevel)
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = Color(0xAA0D0D10)
+                ) {
+                    Text(
+                        text = "${currentVisiblePage + 1} / $actualPageCount",
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                     )
                 }
             }
-        }
-
-        // Clean e-reader bottom status bar matching Image 2 (Time & Battery on bottom-left, page count on bottom-right)
-        Row(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 20.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Text(
-                    text = currentTime,
-                    color = Color(0xFF8E8E93),
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Normal
-                )
-                BatteryPillIcon(level = batteryLevel)
-            }
-
-            Text(
-                text = "${currentPageIndex + 1}/$totalPages",
-                color = Color(0xFF8E8E93),
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Normal
-            )
         }
     }
 }
@@ -949,6 +1084,7 @@ private fun PptxPresentationViewer(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
@@ -1275,6 +1411,7 @@ private fun DocxDocumentViewer(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
@@ -1513,11 +1650,16 @@ private fun XlsxSpreadsheetViewer(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
@@ -1526,7 +1668,14 @@ private fun XlsxSpreadsheetViewer(
                     ) {
                         Text("XLSX", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Black)
                     }
-                    Text(title, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                    Text(
+                        text = title,
+                        color = Color.White,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
 
                 if (documentFile != null) {

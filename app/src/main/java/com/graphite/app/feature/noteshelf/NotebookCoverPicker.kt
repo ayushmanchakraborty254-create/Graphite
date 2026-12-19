@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
@@ -488,6 +489,10 @@ fun FullCoverPickerSheet(
     val categories = listOf("NO COVER", "CUSTOM", "PLAIN", "BAND", "PALETTE", "COMPOSITION", "ABSTRACT", "RETRO")
     var showUnsplashSubscreen by remember { mutableStateOf(false) }
 
+    BackHandler {
+        if (showUnsplashSubscreen) showUnsplashSubscreen = false else onDismiss()
+    }
+
     val galleryPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
@@ -717,6 +722,8 @@ fun UnsplashPhotoPickerScreen(
     var searchQuery by remember { mutableStateOf("") }
     var selectedCategory by remember { mutableStateOf("All") }
     val categories = listOf("All", "Aesthetic & Mood", "Nature & Mountains", "Lakes & Oceans", "Galaxy & Space", "Animals & Wildlife", "Minimalist & Art")
+
+    BackHandler(onBack = onBack)
 
     val galleryPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()

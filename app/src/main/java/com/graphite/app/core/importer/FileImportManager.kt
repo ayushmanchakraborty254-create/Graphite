@@ -30,6 +30,13 @@ enum class ImportDestination {
     BOOKSHELF
 }
 
+enum class DuplicateImportPolicy {
+    AUTO_DISAMBIGUATE,
+    PROMPT,
+    OPEN_EXISTING,
+    SAVE_COPY
+}
+
 sealed interface ImportResult {
     data class SuccessNotebook(
         val notebook: NotebookItem,
@@ -40,7 +47,16 @@ sealed interface ImportResult {
     data class SuccessBook(
         val book: Book,
         val pageCount: Int,
+        val isExistingOpened: Boolean = false,
         val message: String = "PDF document imported to Bookshelf ($pageCount pages)"
+    ) : ImportResult
+
+    data class DuplicateFound(
+        val fileName: String,
+        val existingId: String,
+        val existingTitle: String,
+        val suggestedCopyTitle: String,
+        val destination: ImportDestination
     ) : ImportResult
 
     data class Error(
@@ -78,8 +94,15 @@ class FileImportManager(
     suspend fun importToNotes(
         context: Context,
         uri: Uri,
-        folderId: String = "unfiled"
-    ): ImportResult = importFromUri(context, uri, target = ImportDestination.NOTES, folderId = folderId)
+        folderId: String = "unfiled",
+        duplicatePolicy: DuplicateImportPolicy = DuplicateImportPolicy.PROMPT
+    ): ImportResult = importFromUri(
+        context = context,
+        uri = uri,
+        target = ImportDestination.NOTES,
+        folderId = folderId,
+        duplicatePolicy = duplicatePolicy
+    )
 
     /**
      * Strictly imports a document (PDF) into Bookshelf (books).
@@ -87,8 +110,14 @@ class FileImportManager(
      */
     suspend fun importToBookshelf(
         context: Context,
-        uri: Uri
-    ): ImportResult = importFromUri(context, uri, target = ImportDestination.BOOKSHELF)
+        uri: Uri,
+        duplicatePolicy: DuplicateImportPolicy = DuplicateImportPolicy.PROMPT
+    ): ImportResult = importFromUri(
+        context = context,
+        uri = uri,
+        target = ImportDestination.BOOKSHELF,
+        duplicatePolicy = duplicatePolicy
+    )
 
     /**
      * Imports a document selected by the user via ActivityResultContracts.OpenDocument.
@@ -97,7 +126,8 @@ class FileImportManager(
         context: Context,
         uri: Uri,
         target: ImportDestination = ImportDestination.AUTO,
-        folderId: String = "unfiled"
+        folderId: String = "unfiled",
+        duplicatePolicy: DuplicateImportPolicy = DuplicateImportPolicy.AUTO_DISAMBIGUATE
     ): ImportResult = withContext(ioDispatcher) {
         try {
             // Persist URI read permission if supported by the provider
@@ -146,7 +176,8 @@ class FileImportManager(
                 mimeType = mimeType,
                 bytes = bytes,
                 target = target,
-                folderId = folderId
+                folderId = folderId,
+                duplicatePolicy = duplicatePolicy
             )
         } catch (e: Exception) {
             ImportResult.Error("Failed to import file: ${e.message ?: "Unknown error"}")
@@ -163,7 +194,8 @@ class FileImportManager(
         mimeType: String?,
         bytes: ByteArray,
         target: ImportDestination = ImportDestination.AUTO,
-        folderId: String = "unfiled"
+        folderId: String = "unfiled",
+        duplicatePolicy: DuplicateImportPolicy = DuplicateImportPolicy.AUTO_DISAMBIGUATE
     ): ImportResult = withContext(ioDispatcher) {
         val isPdfByMime = mimeType?.equals("application/pdf", ignoreCase = true) == true
         val isPdfByExtension = displayName.endsWith(".pdf", ignoreCase = true)
@@ -175,7 +207,7 @@ class FileImportManager(
         when (target) {
             ImportDestination.NOTES -> {
                 // Strictly importing into Noteshelf
-                val noteResult = tryImportGraphiteNote(displayName, bytes, folderId)
+                val noteResult = tryImportGraphiteNote(displayName, bytes, folderId, duplicatePolicy)
                 if (noteResult != null) {
                     return@withContext noteResult
                 }
@@ -187,7 +219,8 @@ class FileImportManager(
                     bytes = bytes,
                     isPdf = isPdf,
                     isImage = isImage,
-                    folderId = folderId
+                    folderId = folderId,
+                    duplicatePolicy = duplicatePolicy
                 )
             }
 
@@ -196,14 +229,14 @@ class FileImportManager(
                 if (!isPdf) {
                     return@withContext ImportResult.Error("Only PDF documents (.pdf) are supported in Bookshelf.")
                 }
-                return@withContext importDocumentToBookshelf(context, displayName, mimeType, bytes, true)
+                return@withContext importDocumentToBookshelf(context, displayName, mimeType, bytes, true, duplicatePolicy)
             }
 
             ImportDestination.AUTO -> {
                 if (isPdf) {
-                    return@withContext importDocumentToBookshelf(context, displayName, mimeType, bytes, true)
+                    return@withContext importDocumentToBookshelf(context, displayName, mimeType, bytes, true, duplicatePolicy)
                 }
-                val noteResult = tryImportGraphiteNote(displayName, bytes, folderId)
+                val noteResult = tryImportGraphiteNote(displayName, bytes, folderId, duplicatePolicy)
                 if (noteResult != null) {
                     return@withContext noteResult
                 }
@@ -216,7 +249,8 @@ class FileImportManager(
                         bytes = bytes,
                         isPdf = false,
                         isImage = isImage,
-                        folderId = folderId
+                        folderId = folderId,
+                        duplicatePolicy = duplicatePolicy
                     )
                 }
                 ImportResult.Error(
@@ -237,7 +271,8 @@ class FileImportManager(
         bytes: ByteArray,
         isPdf: Boolean,
         isImage: Boolean = false,
-        folderId: String = "unfiled"
+        folderId: String = "unfiled",
+        duplicatePolicy: DuplicateImportPolicy = DuplicateImportPolicy.AUTO_DISAMBIGUATE
     ): ImportResult {
         if (isPdf && !isPdfHeader(bytes)) {
             return ImportResult.Error("Invalid or corrupted PDF file: missing \"%PDF-\" signature header.")
@@ -245,21 +280,46 @@ class FileImportManager(
 
         val rawTitle = if (displayName.contains('.')) displayName.substringBeforeLast('.') else displayName
 
-        // Prevent duplicate file creation when opening an already-imported file from WhatsApp/external apps
         val existingNote = graphiteRepository.notebooks.value.firstOrNull {
             !it.isDeleted && (
                 it.originalFileName.equals(displayName, ignoreCase = true) ||
                 it.title.equals(rawTitle, ignoreCase = true)
             )
         }
-        if (existingNote != null && !existingNote.filePath.isNullOrBlank()) {
-            val existingFile = File(existingNote.filePath)
-            if (existingFile.exists() && existingFile.length() == bytes.size.toLong()) {
-                return ImportResult.SuccessNotebook(
-                    notebook = existingNote,
-                    syncedToCloud = false,
-                    message = "Opened existing note \"${existingNote.title}\""
-                )
+        if (existingNote != null) {
+            when (duplicatePolicy) {
+                DuplicateImportPolicy.PROMPT -> {
+                    val suggested = graphiteRepository.disambiguateCopyNoteTitle(rawTitle)
+                    return ImportResult.DuplicateFound(
+                        fileName = displayName,
+                        existingId = existingNote.id,
+                        existingTitle = existingNote.title,
+                        suggestedCopyTitle = suggested,
+                        destination = ImportDestination.NOTES
+                    )
+                }
+                DuplicateImportPolicy.OPEN_EXISTING -> {
+                    return ImportResult.SuccessNotebook(
+                        notebook = existingNote,
+                        syncedToCloud = false,
+                        message = "Opened existing note \"${existingNote.title}\""
+                    )
+                }
+                DuplicateImportPolicy.AUTO_DISAMBIGUATE -> {
+                    if (!existingNote.filePath.isNullOrBlank()) {
+                        val existingFile = File(existingNote.filePath)
+                        if (existingFile.exists() && existingFile.length() == bytes.size.toLong()) {
+                            return ImportResult.SuccessNotebook(
+                                notebook = existingNote,
+                                syncedToCloud = false,
+                                message = "Opened existing note \"${existingNote.title}\""
+                            )
+                        }
+                    }
+                }
+                DuplicateImportPolicy.SAVE_COPY -> {
+                    // Explicitly fall through and save copy as "<name>(1)"
+                }
             }
         }
 
@@ -272,43 +332,49 @@ class FileImportManager(
             targetFile.writeBytes(bytes)
 
             val resolvedMimeType = mimeType ?: resolveMimeType(displayName)
+            val parsedOnce = if (!isPdf && !isImage) {
+                DocumentContentParser.parse(bytes, displayName, resolvedMimeType)
+            } else null
+
             val pageCount = if (isPdf) {
                 var count = 1
                 try {
-                    val pfd = ParcelFileDescriptor.open(targetFile, ParcelFileDescriptor.MODE_READ_ONLY)
-                    val renderer = PdfRenderer(pfd)
-                    count = renderer.pageCount
-                    renderer.close()
-                    pfd.close()
+                    ParcelFileDescriptor.open(targetFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                        PdfRenderer(pfd).use { renderer ->
+                            count = renderer.pageCount
+                        }
+                    }
                 } catch (_: Throwable) {
                     try {
-                        val parsed = DocumentContentParser.parse(bytes, displayName, resolvedMimeType)
-                        count = parsed.pageOrSlideCount
+                        count = DocumentContentParser.parse(bytes, displayName, resolvedMimeType).pageOrSlideCount
                     } catch (_: Throwable) {}
                 }
                 count
             } else if (isImage) {
                 1
             } else {
-                val parsed = DocumentContentParser.parse(bytes, displayName, resolvedMimeType)
-                parsed.pageOrSlideCount
+                parsedOnce?.pageOrSlideCount ?: 1
             }
 
-            val disambiguatedTitle = graphiteRepository.disambiguateNoteTitle(rawTitle)
+            val disambiguatedTitle = if (duplicatePolicy == DuplicateImportPolicy.SAVE_COPY) {
+                graphiteRepository.disambiguateCopyNoteTitle(rawTitle)
+            } else {
+                graphiteRepository.disambiguateNoteTitle(rawTitle)
+            }
 
             val previewLines = when {
                 isPdf -> emptyList() // PDFs render natively via PdfRenderer; do not inject title/page count overlays
                 isImage -> emptyList()
                 ext.lowercase() in listOf("docx", "doc") -> {
-                    val parsed = DocumentContentParser.parse(bytes, displayName, resolvedMimeType)
+                    val parsed = parsedOnce!!
                     listOf(displayName, "DOCX • $pageCount pages") + (if (parsed.paragraphs.isNotEmpty()) parsed.paragraphs.take(15) else emptyList())
                 }
                 ext.lowercase() in listOf("pptx", "ppt") -> {
-                    val parsed = DocumentContentParser.parse(bytes, displayName, resolvedMimeType)
+                    val parsed = parsedOnce!!
                     listOf(displayName, "PPTX • $pageCount slides") + (if (parsed.slides.isNotEmpty()) parsed.slides.take(15).map { "Slide ${it.slideNumber}: ${it.title}" } else emptyList())
                 }
                 else -> {
-                    val parsed = DocumentContentParser.parse(bytes, displayName, resolvedMimeType)
+                    val parsed = parsedOnce!!
                     listOf(displayName, "${ext.uppercase()} • $pageCount pages") + (if (parsed.paragraphs.isNotEmpty()) parsed.paragraphs.take(15) else emptyList())
                 }
             }
@@ -330,7 +396,10 @@ class FileImportManager(
                 cover = if (isImage || isPdf) NotebookCover(category = "NONE") else NotebookCover()
             )
 
-            val savedNote = graphiteRepository.addImportedNotebook(importedNote)
+            val savedNote = graphiteRepository.addImportedNotebook(
+                importedNote,
+                autoDisambiguate = duplicatePolicy != DuplicateImportPolicy.SAVE_COPY
+            )
 
             var syncedToCloud = false
             if (supabaseAuthManager?.isAuthenticated() == true && supabaseSyncManager != null) {
@@ -368,7 +437,8 @@ class FileImportManager(
         displayName: String,
         mimeType: String?,
         bytes: ByteArray,
-        isPdf: Boolean
+        isPdf: Boolean,
+        duplicatePolicy: DuplicateImportPolicy = DuplicateImportPolicy.AUTO_DISAMBIGUATE
     ): ImportResult {
         if (isPdf && !isPdfHeader(bytes)) {
             return ImportResult.Error("Invalid or corrupted PDF file: missing \"%PDF-\" signature header.")
@@ -379,18 +449,45 @@ class FileImportManager(
 
         val rawTitle = if (displayName.contains('.')) displayName.substringBeforeLast('.') else displayName
 
-        // Prevent duplicate book creation when opening an already-imported PDF
         val existingBook = graphiteRepository.books.value.firstOrNull {
             it.title.equals(rawTitle, ignoreCase = true)
         }
-        if (existingBook != null && !existingBook.filePath.isNullOrBlank()) {
-            val existingFile = File(existingBook.filePath)
-            if (existingFile.exists() && existingFile.length() == bytes.size.toLong()) {
-                return ImportResult.SuccessBook(
-                    book = existingBook,
-                    pageCount = existingBook.totalChapters,
-                    message = "Opened existing book \"${existingBook.title}\""
-                )
+        if (existingBook != null) {
+            when (duplicatePolicy) {
+                DuplicateImportPolicy.PROMPT -> {
+                    val suggested = graphiteRepository.disambiguateCopyBookTitle(rawTitle)
+                    return ImportResult.DuplicateFound(
+                        fileName = displayName,
+                        existingId = existingBook.id,
+                        existingTitle = existingBook.title,
+                        suggestedCopyTitle = suggested,
+                        destination = ImportDestination.BOOKSHELF
+                    )
+                }
+                DuplicateImportPolicy.OPEN_EXISTING -> {
+                    return ImportResult.SuccessBook(
+                        book = existingBook,
+                        pageCount = existingBook.totalChapters,
+                        isExistingOpened = true,
+                        message = "Opened existing book \"${existingBook.title}\""
+                    )
+                }
+                DuplicateImportPolicy.AUTO_DISAMBIGUATE -> {
+                    if (!existingBook.filePath.isNullOrBlank()) {
+                        val existingFile = File(existingBook.filePath)
+                        if (existingFile.exists() && existingFile.length() == bytes.size.toLong()) {
+                            return ImportResult.SuccessBook(
+                                book = existingBook,
+                                pageCount = existingBook.totalChapters,
+                                isExistingOpened = true,
+                                message = "Opened existing book \"${existingBook.title}\""
+                            )
+                        }
+                    }
+                }
+                DuplicateImportPolicy.SAVE_COPY -> {
+                    // Explicitly fall through and save copy as "<name>(1)"
+                }
             }
         }
 
@@ -405,7 +502,11 @@ class FileImportManager(
             val parsed = DocumentContentParser.parse(bytes, displayName, resolvedMimeType)
             val pageCount = parsed.pageOrSlideCount
 
-            val disambiguatedTitle = graphiteRepository.disambiguateBookTitle(rawTitle)
+            val disambiguatedTitle = if (duplicatePolicy == DuplicateImportPolicy.SAVE_COPY) {
+                graphiteRepository.disambiguateCopyBookTitle(rawTitle)
+            } else {
+                graphiteRepository.disambiguateBookTitle(rawTitle)
+            }
 
             val importedBook = Book(
                 id = UUID.randomUUID().toString(),
@@ -462,7 +563,8 @@ class FileImportManager(
     private suspend fun tryImportGraphiteNote(
         displayName: String,
         bytes: ByteArray,
-        folderId: String = "unfiled"
+        folderId: String = "unfiled",
+        duplicatePolicy: DuplicateImportPolicy = DuplicateImportPolicy.AUTO_DISAMBIGUATE
     ): ImportResult? {
         val text = try {
             bytes.toString(Charsets.UTF_8).trim()
@@ -486,6 +588,33 @@ class FileImportManager(
                 displayName.removeSuffix(".graphite").removeSuffix(".json")
             }
 
+            val existing = graphiteRepository.notebooks.value.firstOrNull {
+                !it.isDeleted && it.title.equals(baseTitle, ignoreCase = true)
+            }
+            if (existing != null) {
+                when (duplicatePolicy) {
+                    DuplicateImportPolicy.PROMPT -> {
+                        return ImportResult.DuplicateFound(
+                            fileName = displayName,
+                            existingId = existing.id,
+                            existingTitle = existing.title,
+                            suggestedCopyTitle = graphiteRepository.disambiguateCopyNoteTitle(baseTitle),
+                            destination = ImportDestination.NOTES
+                        )
+                    }
+                    DuplicateImportPolicy.OPEN_EXISTING -> {
+                        return ImportResult.SuccessNotebook(notebook = existing, syncedToCloud = false, message = "Opened existing note \"${existing.title}\"")
+                    }
+                    DuplicateImportPolicy.AUTO_DISAMBIGUATE, DuplicateImportPolicy.SAVE_COPY -> {}
+                }
+            }
+
+            val resolvedCopyTitle = if (duplicatePolicy == DuplicateImportPolicy.SAVE_COPY) {
+                graphiteRepository.disambiguateCopyNoteTitle(baseTitle)
+            } else {
+                baseTitle
+            }
+
             val targetFolder = if (payload.folderId.isNotBlank() && payload.folderId != "unfiled") {
                 payload.folderId
             } else {
@@ -494,7 +623,7 @@ class FileImportManager(
 
             val importedNote = NotebookItem(
                 id = UUID.randomUUID().toString(),
-                title = baseTitle,
+                title = resolvedCopyTitle,
                 folderId = targetFolder,
                 paperStyle = paperStyle,
                 previewLines = payload.previewLines.ifEmpty { listOf("Imported Note") },
@@ -504,7 +633,10 @@ class FileImportManager(
                 updatedAtMillis = System.currentTimeMillis()
             )
 
-            val savedNote = graphiteRepository.addImportedNotebook(importedNote)
+            val savedNote = graphiteRepository.addImportedNotebook(
+                importedNote,
+                autoDisambiguate = duplicatePolicy != DuplicateImportPolicy.SAVE_COPY
+            )
 
             // Sync with Supabase if online and authenticated
             var syncedToCloud = false

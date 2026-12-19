@@ -329,7 +329,8 @@ class AppUpdateManager(
             onComplete(false)
             return
         }
-        if (!isManualCheck && currentState is UpdateState.Checking) {
+        if (!isManualCheck && (currentState is UpdateState.Checking || currentState is UpdateState.Available || currentState is UpdateState.Error)) {
+            onComplete(false)
             return
         }
 
@@ -351,7 +352,9 @@ class AppUpdateManager(
             } catch (_: Exception) {}
         }
 
-        _updateState.value = UpdateState.Checking
+        if (isManualCheck) {
+            _updateState.value = UpdateState.Checking
+        }
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 var updateInfo: UpdateInfo? = null
@@ -847,7 +850,9 @@ class AppUpdateManager(
     }
 
     fun dismissUpdate(context: Context? = null, sha: String? = null) {
-        val targetSha = sha ?: (_updateState.value as? UpdateState.Available)?.info?.commitSha
+        val targetSha = sha
+            ?: (_updateState.value as? UpdateState.Available)?.info?.commitSha
+            ?: _latestAvailableUpdate.value?.commitSha
         if (context != null && !targetSha.isNullOrBlank()) {
             context.getSharedPreferences("graphite_updater", Context.MODE_PRIVATE)
                 .edit()
@@ -940,15 +945,15 @@ class AppUpdateManager(
                 } catch (_: Exception) {}
             }
 
-            // Record this release SHA and versionCode as installed so Graphite will not loop upon app restart
+            // Record a short installer snooze cooldown rather than marking installed prematurely
+            // (If install succeeds, the new BuildConfig.VERSION_CODE / GIT_COMMIT_SHA will match; if user cancels, they aren't stuck)
             val targetSha = _latestAvailableUpdate.value?.commitSha
-            val targetVersionCode = _latestAvailableUpdate.value?.versionCode ?: 0
-            context.getSharedPreferences("graphite_updater", Context.MODE_PRIVATE)
-                .edit()
-                .putString("last_installed_sha", targetSha ?: "")
-                .putInt("last_installed_version_code", targetVersionCode)
-                .putLong("last_installed_time", System.currentTimeMillis())
-                .apply()
+            if (!targetSha.isNullOrBlank()) {
+                context.getSharedPreferences("graphite_updater", Context.MODE_PRIVATE)
+                    .edit()
+                    .putLong("snoozed_until_$targetSha", System.currentTimeMillis() + 10 * 60 * 1000L)
+                    .apply()
+            }
 
             context.startActivity(installIntent)
         } catch (e: Exception) {

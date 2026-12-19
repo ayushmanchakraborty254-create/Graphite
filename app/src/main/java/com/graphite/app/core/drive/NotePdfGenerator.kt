@@ -80,22 +80,10 @@ object NotePdfGenerator {
         } else if (isImage) {
             val originalFile = File(path!!)
             if (originalFile.exists() && originalFile.length() > 0) {
-                val hasEdits = notebook.initialStrokes.isNotEmpty() ||
-                        notebook.previewLines.any { it.startsWith("[GRAPHITE_TEXTBOX:") || it.startsWith("[GRAPHITE_IMAGE:") }
-                if (!hasEdits) {
-                    try {
-                        return originalFile.readBytes()
-                    } catch (_: Exception) {}
-                } else {
-                    try {
-                        val annotated = renderAnnotatedImagePdf(originalFile, notebook)
-                        if (annotated.isNotEmpty()) return annotated
-                    } catch (_: Throwable) {
-                        try {
-                            return originalFile.readBytes()
-                        } catch (_: Exception) {}
-                    }
-                }
+                try {
+                    val annotated = renderAnnotatedImagePdf(originalFile, notebook)
+                    if (annotated.isNotEmpty()) return annotated
+                } catch (_: Throwable) {}
             }
         }
 
@@ -117,28 +105,34 @@ object NotePdfGenerator {
 
         try {
             for (pageIdx in 0 until pageCount) {
-                val page = renderer.openPage(pageIdx)
-                val renderScale = 2.0f
-                val bmpW = (page.width * renderScale).toInt().coerceAtLeast(1)
-                val bmpH = (page.height * renderScale).toInt().coerceAtLeast(1)
-                val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
-                val bmpCanvas = Canvas(bmp)
-                bmpCanvas.drawColor(android.graphics.Color.WHITE)
-                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
-                page.close()
+                val rawPageW: Int
+                val rawPageH: Int
+                val bmp: Bitmap
+                renderer.openPage(pageIdx).use { page ->
+                    rawPageW = page.width.coerceAtLeast(1)
+                    rawPageH = page.height.coerceAtLeast(1)
+                    val renderScale = (2048f / maxOf(rawPageW, rawPageH).toFloat()).coerceIn(1.0f, 2.0f)
+                    val bmpW = (rawPageW * renderScale).toInt().coerceAtLeast(1)
+                    val bmpH = (rawPageH * renderScale).toInt().coerceAtLeast(1)
+                    bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+                    val bmpCanvas = Canvas(bmp)
+                    bmpCanvas.drawColor(android.graphics.Color.WHITE)
+                    val matrix = android.graphics.Matrix().apply { postScale(renderScale, renderScale) }
+                    page.render(bmp, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+                }
 
-                val pageInfo = PdfDocument.PageInfo.Builder(page.width, page.height, pageIdx + 1).create()
+                val pageInfo = PdfDocument.PageInfo.Builder(rawPageW, rawPageH, pageIdx + 1).create()
                 val docPage = document.startPage(pageInfo)
                 val canvas = docPage.canvas
 
                 // Draw base page bitmap
-                val srcRect = Rect(0, 0, bmpW, bmpH)
-                val dstRect = RectF(0f, 0f, page.width.toFloat(), page.height.toFloat())
+                val srcRect = Rect(0, 0, bmp.width, bmp.height)
+                val dstRect = RectF(0f, 0f, rawPageW.toFloat(), rawPageH.toFloat())
                 canvas.drawBitmap(bmp, srcRect, dstRect, null)
                 bmp.recycle()
 
-                val pageW = page.width.toFloat()
-                val pageH = page.height.toFloat()
+                val pageW = rawPageW.toFloat()
+                val pageH = rawPageH.toFloat()
 
                 // Draw images/stickers on this page
                 val pageImages = images.filter { it.pageIndex == pageIdx }.sortedBy { it.zIndex }
@@ -171,11 +165,26 @@ object NotePdfGenerator {
         }
     }
 
+    private fun decodeDownsampledBitmap(file: File, maxDim: Int = 2048): Bitmap? {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            var sampleSize = 1
+            while (bounds.outWidth / sampleSize > maxDim || bounds.outHeight / sampleSize > maxDim) {
+                sampleSize *= 2
+            }
+            val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            BitmapFactory.decodeFile(file.absolutePath, opts)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     /**
      * Renders an imported image note with markings/text/stickers into a clean PDF.
      */
     private fun renderAnnotatedImagePdf(imageFile: File, notebook: NotebookItem): ByteArray {
-        val bmp = BitmapFactory.decodeFile(imageFile.absolutePath) ?: return imageFile.readBytes()
+        val bmp = decodeDownsampledBitmap(imageFile, maxDim = 2200) ?: return generateFallbackPdfBytes(notebook)
         val document = PdfDocument()
 
         val pageW = bmp.width.coerceAtLeast(1)
@@ -217,7 +226,8 @@ object NotePdfGenerator {
             document.close()
             return outStream.toByteArray()
         } catch (_: Throwable) {
-            return imageFile.readBytes()
+            try { document.close() } catch (_: Throwable) {}
+            return generateFallbackPdfBytes(notebook)
         }
     }
 
@@ -277,7 +287,7 @@ object NotePdfGenerator {
     ) {
         val file = File(img.filePath)
         if (!file.exists() || file.length() == 0L) return
-        val imgBmp = BitmapFactory.decodeFile(file.absolutePath) ?: return
+        val imgBmp = decodeDownsampledBitmap(file, maxDim = 1600) ?: return
 
         try {
             val x = img.xRatio * pageW
@@ -288,6 +298,13 @@ object NotePdfGenerator {
             canvas.save()
             if (img.rotationDegrees != 0f) {
                 canvas.rotate(img.rotationDegrees, x + w / 2f, y + h / 2f)
+            }
+            if (img.isCircleCrop) {
+                val clipPath = Path().apply {
+                    val radius = minOf(w, h) * 0.5f
+                    addCircle(x + w * 0.5f, y + h * 0.5f, radius, Path.Direction.CW)
+                }
+                canvas.clipPath(clipPath)
             }
 
             val paint = Paint().apply {
@@ -316,23 +333,39 @@ object NotePdfGenerator {
             android.graphics.Color.BLACK
         }
 
-        val fontSize = box.fontSizeSp * (pageW / 600f).coerceIn(0.6f, 3.0f)
-        val textPaint = Paint().apply {
+        val fontSize = box.fontSizeSp * (pageW / 720f).coerceIn(0.6f, 3.0f)
+        val textPaint = android.text.TextPaint().apply {
             color = colorInt
             textSize = fontSize
             isFakeBoldText = box.isBold
+            textSkewX = if (box.isItalic) -0.25f else 0f
+            isUnderlineText = box.isUnderline
+            isStrikeThruText = box.isStrikethrough
             isAntiAlias = true
         }
 
         val startX = box.xRatio * pageW
-        var currentY = (box.yRatio * pageH) + fontSize
-        val lines = box.text.split("\n")
-        val lineHeight = fontSize * 1.25f
-
-        for (line in lines) {
-            canvas.drawText(line, startX, currentY, textPaint)
-            currentY += lineHeight
+        val startY = box.yRatio * pageH
+        val maxWrapWidth = if (!box.isAutoWidth && box.widthRatio > 0f) {
+            (box.widthRatio * pageW).toInt().coerceAtLeast(40)
+        } else {
+            (pageW - startX).toInt().coerceAtLeast(100)
         }
+
+        val align = when (box.textAlign.lowercase()) {
+            "center" -> android.text.Layout.Alignment.ALIGN_CENTER
+            "right" -> android.text.Layout.Alignment.ALIGN_OPPOSITE
+            else -> android.text.Layout.Alignment.ALIGN_NORMAL
+        }
+        val layout = android.text.StaticLayout.Builder
+            .obtain(box.text, 0, box.text.length, textPaint, maxWrapWidth)
+            .setAlignment(align)
+            .setIncludePad(false)
+            .build()
+        canvas.save()
+        canvas.translate(startX, startY)
+        layout.draw(canvas)
+        canvas.restore()
     }
 
     private fun drawCanonicalStrokes(
@@ -344,31 +377,50 @@ object NotePdfGenerator {
         val scale = pageW / 1000f
 
         for (stroke in strokes) {
-            if (stroke.toolType == InkToolType.ERASER || stroke.points.size < 2) continue
+            if (stroke.toolType == InkToolType.ERASER || stroke.points.isEmpty()) continue
 
             val baseColor = stroke.color.toArgb()
+            val strokeW = maxOf(0.8f, stroke.baseWidth * scale)
+            if (stroke.points.size == 1) {
+                val p = stroke.points.first()
+                val dotPaint = Paint().apply {
+                    color = baseColor
+                    style = Paint.Style.FILL
+                    isAntiAlias = true
+                }
+                canvas.drawCircle(p.x * scale, p.y * scale, strokeW * 0.5f, dotPaint)
+                continue
+            }
+
             val strokePaint = Paint().apply {
                 color = baseColor
                 style = Paint.Style.STROKE
                 strokeCap = Paint.Cap.ROUND
                 strokeJoin = Paint.Join.ROUND
                 isAntiAlias = true
-                strokeWidth = maxOf(1.5f, stroke.baseWidth * scale)
+                strokeWidth = strokeW
             }
 
             val path = Path()
             val first = stroke.points.first()
             path.moveTo(first.x * scale, first.y * scale)
 
-            for (i in 1 until stroke.points.size) {
-                val prev = stroke.points[i - 1]
-                val curr = stroke.points[i]
-                val midX = (prev.x + curr.x) / 2f * scale
-                val midY = (prev.y + curr.y) / 2f * scale
-                path.quadTo(prev.x * scale, prev.y * scale, midX, midY)
+            if (stroke.toolType == InkToolType.SHAPE) {
+                for (i in 1 until stroke.points.size) {
+                    val p = stroke.points[i]
+                    path.lineTo(p.x * scale, p.y * scale)
+                }
+            } else {
+                for (i in 1 until stroke.points.size) {
+                    val prev = stroke.points[i - 1]
+                    val curr = stroke.points[i]
+                    val midX = (prev.x + curr.x) / 2f * scale
+                    val midY = (prev.y + curr.y) / 2f * scale
+                    path.quadTo(prev.x * scale, prev.y * scale, midX, midY)
+                }
+                val last = stroke.points.last()
+                path.lineTo(last.x * scale, last.y * scale)
             }
-            val last = stroke.points.last()
-            path.lineTo(last.x * scale, last.y * scale)
 
             canvas.drawPath(path, strokePaint)
         }
@@ -461,8 +513,8 @@ object NotePdfGenerator {
         // Draw Paper background patterns
         drawPaperPattern(canvas, notebook.paperStyle, width, height, isForExportPdf)
 
-        // Draw Notebook Header on first page only
-        if (pageIndex == 0) {
+        // Draw Notebook Header only on Drive thumbnail preview (not PDF export where strokes match canvas coordinates)
+        if (!isForExportPdf && pageIndex == 0) {
             val titlePaint = Paint().apply {
                 color = if (isForExportPdf) android.graphics.Color.parseColor("#1A1A1A") else android.graphics.Color.WHITE
                 textSize = width * 0.045f
@@ -554,11 +606,60 @@ object NotePdfGenerator {
                     x += dotSpacing
                 }
             }
+            PaperStyle.ENGINEERING_GRID, PaperStyle.HEXAGONAL_GRID -> {
+                val gridSpacing = width * 0.038f
+                var x = width * 0.05f
+                while (x < width * 0.95f) {
+                    canvas.drawLine(x, height * 0.05f, x, height * 0.95f, linePaint)
+                    x += gridSpacing
+                }
+                var y = height * 0.05f
+                while (y < height * 0.95f) {
+                    canvas.drawLine(width * 0.05f, y, width * 0.95f, y, linePaint)
+                    y += gridSpacing
+                }
+            }
+            PaperStyle.CORNELL_A, PaperStyle.CORNELL_B -> {
+                val marginPaint = Paint().apply {
+                    color = android.graphics.Color.parseColor("#80CBD8")
+                    strokeWidth = 1.5f
+                }
+                canvas.drawLine(width * 0.25f, height * 0.05f, width * 0.25f, height * 0.85f, marginPaint)
+                canvas.drawLine(width * 0.05f, height * 0.85f, width * 0.95f, height * 0.85f, marginPaint)
+                val lineSpacing = height * 0.036f
+                var y = height * 0.12f
+                while (y < height * 0.85f) {
+                    canvas.drawLine(width * 0.25f, y, width * 0.95f, y, linePaint)
+                    y += lineSpacing
+                }
+            }
+            PaperStyle.LEGAL -> {
+                val redMargin = Paint().apply {
+                    color = android.graphics.Color.parseColor("#E57373")
+                    strokeWidth = 1.5f
+                }
+                canvas.drawLine(width * 0.16f, height * 0.04f, width * 0.16f, height * 0.96f, redMargin)
+                val lineSpacing = height * 0.036f
+                var y = height * 0.10f
+                while (y < height * 0.95f) {
+                    canvas.drawLine(width * 0.05f, y, width * 0.95f, y, linePaint)
+                    y += lineSpacing
+                }
+            }
+            PaperStyle.MUSIC_SCORE, PaperStyle.GUITAR_SCORE, PaperStyle.GUITAR_TABLATURE -> {
+                val staffLines = if (paperStyle == PaperStyle.GUITAR_TABLATURE) 6 else 5
+                var groupTop = height * 0.10f
+                val gap = height * 0.012f
+                while (groupTop + gap * (staffLines - 1) < height * 0.92f) {
+                    for (line in 0 until staffLines) {
+                        val y = groupTop + line * gap
+                        canvas.drawLine(width * 0.06f, y, width * 0.94f, y, linePaint)
+                    }
+                    groupTop += gap * (staffLines + 4)
+                }
+            }
             PaperStyle.BLANK -> {
                 // No lines
-            }
-            else -> {
-                // Default / Education / Music templates
             }
         }
     }

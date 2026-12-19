@@ -30,6 +30,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -585,9 +587,11 @@ class DefaultDriveApiV3Uploader(
     ): Result<DriveRemoteFile?> = withContext(Dispatchers.IO) {
         try {
             val driveService = getDriveService(accountEmail)
-            var q = "name = '$fileName' and trashed = false"
+            val escapedFileName = fileName.replace("'", "\\'")
+            var q = "name = '$escapedFileName' and trashed = false"
             if (!parentFolderId.isNullOrBlank()) {
-                q += " and '$parentFolderId' in parents"
+                val escapedParentId = parentFolderId.replace("'", "\\'")
+                q += " and '$escapedParentId' in parents"
             }
             val result = driveService.files().list()
                 .setQ(q)
@@ -673,6 +677,7 @@ class GoogleDriveManager(
 ) {
 
     private val json = Json { prettyPrint = true }
+    private val notesSyncMutex = Mutex()
 
     private val _authStatus = MutableStateFlow<DriveAuthStatus>(DriveAuthStatus.NotAuthorized)
     val authStatus: StateFlow<DriveAuthStatus> = _authStatus.asStateFlow()
@@ -751,13 +756,17 @@ class GoogleDriveManager(
         val resolvedEmail = (account?.account?.name ?: account?.email)?.takeIf { it.isNotBlank() && it != "authorized_user" && it != "null" }
             ?: getAuthorizedAccountEmail()
 
-        if (!resolvedEmail.isNullOrBlank()) {
+        if (!resolvedEmail.isNullOrBlank() && hasScope) {
             if (_authStatus.value !is DriveAuthStatus.Authorized) {
                 saveAuthorizedAccount(resolvedEmail)
             }
-            return hasScope || account != null || (_authStatus.value is DriveAuthStatus.Authorized)
+            return true
         }
-        return false
+        return if (account != null) {
+            hasScope
+        } else {
+            _authStatus.value is DriveAuthStatus.Authorized && !getAuthorizedAccountEmail().isNullOrBlank()
+        }
     }
 
     /**
@@ -2407,6 +2416,7 @@ class GoogleDriveManager(
     }
 
     suspend fun syncNotesWithDrive(context: Context, targetEmail: String? = null): Result<Int> = withContext(ioDispatcher) {
+        notesSyncMutex.withLock {
         val accountEmail = targetEmail?.takeIf { it.isNotBlank() && it != "authorized_user" && it != "null" }
             ?: secureStorage.getString(KEY_DRIVE_ACCOUNT_EMAIL)?.takeIf { it.isNotBlank() && it != "authorized_user" && it != "null" }
             ?: secureStorage.getString("google_user_email")?.takeIf { it.isNotBlank() && it != "authorized_user" && it != "null" }
@@ -2419,7 +2429,7 @@ class GoogleDriveManager(
         if (accountEmail.isNullOrBlank()) {
             _isSyncingNotes.value = false
             _notesSyncStatus.value = "Google account authorization required"
-            return@withContext Result.failure(IllegalStateException("Google account authorization required to sync notes."))
+            return@withLock Result.failure(IllegalStateException("Google account authorization required to sync notes."))
         }
 
         // Strict account isolation: Verify that repository active user matches Drive account
@@ -2427,7 +2437,7 @@ class GoogleDriveManager(
         if (activeUid == null || !activeUid.equals(accountEmail, ignoreCase = true)) {
             _isSyncingNotes.value = false
             _notesSyncStatus.value = "Account mismatch: active user ($activeUid) does not match Drive account ($accountEmail)"
-            return@withContext Result.failure(IllegalStateException("Account mismatch: active user ($activeUid) does not match Drive account ($accountEmail)"))
+            return@withLock Result.failure(IllegalStateException("Account mismatch: active user ($activeUid) does not match Drive account ($accountEmail)"))
         }
 
         saveAuthorizedAccount(accountEmail)
@@ -2435,7 +2445,7 @@ class GoogleDriveManager(
         if (!hasDrivePermission(context)) {
             _isSyncingNotes.value = false
             _notesSyncStatus.value = "Google Drive authorization required"
-            return@withContext Result.failure(IllegalStateException("Google Drive permission required. Please grant Drive permission to sync."))
+            return@withLock Result.failure(IllegalStateException("Google Drive permission required. Please grant Drive permission to sync."))
         }
 
         _isSyncingNotes.value = true
@@ -2462,29 +2472,26 @@ class GoogleDriveManager(
                     val ex = remoteInFolder.exceptionOrNull() ?: remoteAnywhere.exceptionOrNull() ?: IOException("Failed to connect to Google Drive")
                     _isSyncingNotes.value = false
                     _notesSyncStatus.value = "Drive error: ${ex.message}"
-                    return@withContext Result.failure(ex)
+                    return@withLock Result.failure(ex)
                 }
                 remoteAnywhere.getOrNull()
             }
 
-            // 2. If existing and local notes are empty, download and reconcile (e.g. fresh install before Supabase sync)
+            // 2. If backup exists in Drive, download and reconcile (newest-wins merge preserves local changes too)
             if (existingRemote != null) {
-                val hasLocalNotes = GraphiteRepository.getAllNotesForActiveUser().isNotEmpty()
-                if (!hasLocalNotes) {
-                    _notesSyncStatus.value = "Fetching existing remote notes..."
-                    val downloadRes = uploader.downloadFile(accountEmail, existingRemote.id)
-                    if (downloadRes.isSuccess) {
-                        val remoteBytes = downloadRes.getOrThrow()
-                        if (remoteBytes.isNotEmpty()) {
-                            val remoteJson = remoteBytes.toString(Charsets.UTF_8)
-                            GraphiteRepository.importNotesFromJson(remoteJson, userId = accountEmail)
-                        }
-                    } else {
-                        val ex = downloadRes.exceptionOrNull() ?: IOException("Failed to download notes backup from Drive")
-                        _isSyncingNotes.value = false
-                        _notesSyncStatus.value = "Download failed: ${ex.message}"
-                        return@withContext Result.failure(ex)
+                _notesSyncStatus.value = "Merging remote Drive backup..."
+                val downloadRes = uploader.downloadFile(accountEmail, existingRemote.id)
+                if (downloadRes.isSuccess) {
+                    val remoteBytes = downloadRes.getOrThrow()
+                    if (remoteBytes.isNotEmpty()) {
+                        val remoteJson = remoteBytes.toString(Charsets.UTF_8)
+                        GraphiteRepository.importNotesFromJson(remoteJson, userId = accountEmail)
                     }
+                } else if (GraphiteRepository.getAllNotesForActiveUser().isEmpty()) {
+                    val ex = downloadRes.exceptionOrNull() ?: IOException("Failed to download notes backup from Drive")
+                    _isSyncingNotes.value = false
+                    _notesSyncStatus.value = "Download failed: ${ex.message}"
+                    return@withLock Result.failure(ex)
                 }
             }
 
@@ -2566,6 +2573,7 @@ class GoogleDriveManager(
             _isSyncingNotes.value = false
             _notesSyncStatus.value = "Notes sync failed: ${e.message}"
             Result.failure(e)
+        }
         }
     }
 

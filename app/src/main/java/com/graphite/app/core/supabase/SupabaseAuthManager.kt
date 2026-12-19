@@ -51,6 +51,12 @@ class SupabaseAuthManager(
 
     fun isAuthenticated(): Boolean = currentSession != null
 
+    fun hasVerifiedGoTrueSession(): Boolean {
+        val session = currentSession ?: return false
+        if (session.accessToken.isBlank() || session.accessToken == publishableKey) return false
+        return secureStorage.getString(KEY_IS_GOTRUE_VERIFIED) == "true" || !session.refreshToken.isNullOrBlank()
+    }
+
     private fun restoreSession() {
         val token = secureStorage.getString(KEY_ACCESS_TOKEN)
         val userId = secureStorage.getString(KEY_USER_ID)
@@ -258,6 +264,7 @@ class SupabaseAuthManager(
         secureStorage.remove(KEY_USER_ID)
         secureStorage.remove(KEY_USER_EMAIL)
         secureStorage.remove(KEY_EXPIRES_AT)
+        secureStorage.remove(KEY_IS_GOTRUE_VERIFIED)
         _authState.value = SupabaseAuthState.Unauthenticated
     }
 
@@ -297,6 +304,7 @@ class SupabaseAuthManager(
                 refreshToken = finalRefreshToken
             )
             saveSessionToStorage(session)
+            secureStorage.putString(KEY_IS_GOTRUE_VERIFIED, "true")
             _authState.value = SupabaseAuthState.Authenticated(session)
             return Result.success(session)
         }
@@ -335,5 +343,6 @@ class SupabaseAuthManager(
         private const val KEY_USER_ID = "supabase_user_id"
         private const val KEY_USER_EMAIL = "supabase_user_email"
         private const val KEY_EXPIRES_AT = "supabase_expires_at"
+        private const val KEY_IS_GOTRUE_VERIFIED = "supabase_is_gotrue_verified"
     }
 }

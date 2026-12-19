@@ -95,6 +95,8 @@ fun BookshelfScreen(
     var showImportDialog by remember { mutableStateOf(false) }
     var importStatusMessage by remember { mutableStateOf<String?>(null) }
     var isImportingDocument by remember { mutableStateOf(false) }
+    var pendingDuplicateUri by remember { mutableStateOf<android.net.Uri?>(null) }
+    var pendingDuplicateInfo by remember { mutableStateOf<ImportResult.DuplicateFound?>(null) }
 
     // Sort & View state
     var sortMenuExpanded by remember { mutableStateOf(false) }
@@ -148,17 +150,24 @@ fun BookshelfScreen(
         if (uri != null) {
             isImportingDocument = true
             scope.launch {
-                val result = fileImportManager.importToBookshelf(context, uri)
+                val result = fileImportManager.importToBookshelf(
+                    context = context,
+                    uri = uri,
+                    duplicatePolicy = com.graphite.app.core.importer.DuplicateImportPolicy.PROMPT
+                )
                 isImportingDocument = false
                 when (result) {
                     is ImportResult.SuccessBook -> {
                         importStatusMessage = "Imported \"${result.book.title}\" (${result.pageCount} pages) to Bookshelf"
-                        // Auto-upload to synced Drive folder if configured
-                        if (driveManager.hasBookshelfSyncConfigured()) {
+                        if (!result.isExistingOpened && driveManager.hasBookshelfSyncConfigured()) {
                             driveManager.uploadBookToSyncedDriveFolder(context, result.book)
                         }
                         showImportDialog = false
                         onOpenBook(result.book.id)
+                    }
+                    is ImportResult.DuplicateFound -> {
+                        pendingDuplicateUri = uri
+                        pendingDuplicateInfo = result
                     }
                     is ImportResult.SuccessNotebook -> {
                         importStatusMessage = "Imported note \"${result.notebook.title}\""
@@ -170,6 +179,49 @@ fun BookshelfScreen(
                 }
             }
         }
+    }
+
+    val dupBookInfo = pendingDuplicateInfo
+    val dupBookUri = pendingDuplicateUri
+    if (dupBookInfo != null && dupBookUri != null) {
+        com.graphite.app.core.importer.DuplicateFileWarningDialog(
+            duplicate = dupBookInfo,
+            isProcessing = isImportingDocument,
+            onSaveAgain = {
+                isImportingDocument = true
+                scope.launch {
+                    val res = fileImportManager.importToBookshelf(
+                        context = context,
+                        uri = dupBookUri,
+                        duplicatePolicy = com.graphite.app.core.importer.DuplicateImportPolicy.SAVE_COPY
+                    )
+                    isImportingDocument = false
+                    pendingDuplicateUri = null
+                    pendingDuplicateInfo = null
+                    if (res is ImportResult.SuccessBook) {
+                        importStatusMessage = "Saved copy \"${res.book.title}\" (${res.pageCount} pages)"
+                        if (driveManager.hasBookshelfSyncConfigured()) {
+                            driveManager.uploadBookToSyncedDriveFolder(context, res.book)
+                        }
+                        showImportDialog = false
+                        onOpenBook(res.book.id)
+                    } else if (res is ImportResult.Error) {
+                        importStatusMessage = res.message
+                    }
+                }
+            },
+            onOpenExisting = {
+                val existingId = dupBookInfo.existingId
+                pendingDuplicateUri = null
+                pendingDuplicateInfo = null
+                showImportDialog = false
+                onOpenBook(existingId)
+            },
+            onCancel = {
+                pendingDuplicateUri = null
+                pendingDuplicateInfo = null
+            }
+        )
     }
 
     var isAuthorizingCloudPicker by remember { mutableStateOf(false) }
@@ -1935,7 +1987,7 @@ private fun Modifier.bookshelfTapModifier(
                     }
                 }
             }
-        } catch (_: Exception) {
+        } catch (_: kotlinx.coroutines.TimeoutCancellationException) {
             isLongPressed = true
             down.consume()
             onLongClick()

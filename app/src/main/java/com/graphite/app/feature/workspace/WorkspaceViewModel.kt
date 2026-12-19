@@ -103,6 +103,7 @@ class WorkspaceViewModel : ViewModel() {
     ) {
         val currentStrokes = _uiState.value.strokes
         val erasedItems = mutableListOf<IndexedStroke>()
+        val replacementStrokes = mutableListOf<InkStroke>()
         val remainingStrokes = mutableListOf<InkStroke>()
         var didModify = false
 
@@ -114,6 +115,7 @@ class WorkspaceViewModel : ViewModel() {
                 erasedItems.add(IndexedStroke(i, stroke))
                 if (mode == EraserModeType.PRECISION_AREA) {
                     val sliced = sliceStrokePrecision(stroke, x, y, eraserRadius)
+                    replacementStrokes.addAll(sliced)
                     remainingStrokes.addAll(sliced)
                 }
             } else {
@@ -122,7 +124,7 @@ class WorkspaceViewModel : ViewModel() {
         }
 
         if (didModify) {
-            historyManager.recordEraseStrokes(erasedItems)
+            historyManager.recordEraseStrokes(erasedItems, replacementStrokes)
             _uiState.update { current ->
                 current.copy(
                     strokes = remainingStrokes,
@@ -270,16 +272,27 @@ class WorkspaceViewModel : ViewModel() {
     fun translateStrokes(indices: Set<Int>, dx: Float, dy: Float) {
         if (indices.isEmpty() || (dx == 0f && dy == 0f)) return
         val currentStrokes = _uiState.value.strokes.toMutableList()
+        val movedIds = HashSet<String>()
         for (idx in indices) {
             if (idx in currentStrokes.indices) {
                 val s = currentStrokes[idx]
+                movedIds.add(s.id)
                 val translatedPoints = s.points.map { p ->
                     p.copy(x = p.x + dx, y = p.y + dy)
                 }
                 currentStrokes[idx] = s.copy(points = translatedPoints)
             }
         }
-        _uiState.update { it.copy(strokes = currentStrokes) }
+        if (movedIds.isNotEmpty()) {
+            historyManager.recordTranslateStrokes(movedIds, dx, dy)
+        }
+        _uiState.update { current ->
+            current.copy(
+                strokes = currentStrokes,
+                canUndo = historyManager.canUndo,
+                canRedo = historyManager.canRedo
+            )
+        }
         currentNotebookId?.let { id ->
             GraphiteRepository.updateNotebookStrokes(id, currentStrokes)
         }

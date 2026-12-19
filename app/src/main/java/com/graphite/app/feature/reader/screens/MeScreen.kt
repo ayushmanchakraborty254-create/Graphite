@@ -84,22 +84,27 @@ fun MeScreen(
         if (authResult.isSuccess) {
             isSyncingBoth = true
             scope.launch {
-                val driveResult = driveManager.syncNotesWithDrive(context)
-                val supabaseResult = syncManager.syncNotes()
-                isSyncingBoth = false
+                try {
+                    val driveResult = driveManager.syncNotesWithDrive(context)
+                    val supabaseResult = syncManager.syncNotes()
 
-                val msg = buildString {
-                    if (driveResult.isSuccess) {
-                        appendLine("✓ Google Drive: Successfully backed up & synced ${driveResult.getOrNull()} notes.")
-                    } else {
-                        appendLine("• Google Drive: ${driveResult.exceptionOrNull()?.message ?: "Check connection"}")
+                    val msg = buildString {
+                        if (supabaseResult.isSuccess) {
+                            appendLine("✓ Supabase: Synced ${supabaseResult.getOrNull()} notes.")
+                        } else {
+                            appendLine("❌ Supabase: ${supabaseResult.exceptionOrNull()?.message ?: "Sync failed"}")
+                        }
+                        if (driveResult.isSuccess) {
+                            appendLine("✓ Google Drive: Synced ${driveResult.getOrNull()} notes.")
+                        } else {
+                            appendLine("• Google Drive: ${driveResult.exceptionOrNull()?.message ?: "Check connection"}")
+                        }
                     }
-                    if (supabaseResult.isSuccess) {
-                        appendLine("✓ Supabase: Synced ${supabaseResult.getOrNull()} notes.")
-                    }
+                    syncResultMessage = msg.trim()
+                    showSyncResultDialog = true
+                } finally {
+                    isSyncingBoth = false
                 }
-                syncResultMessage = msg.trim()
-                showSyncResultDialog = true
             }
         }
     }
@@ -411,28 +416,34 @@ fun MeScreen(
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             FilledTonalButton(
                                 onClick = {
-                                    if (!driveManager.hasDrivePermission(context)) {
-                                        val intent = driveManager.createAuthorizationIntent(context)
-                                        driveAuthLauncher.launch(intent)
-                                    } else {
-                                        isSyncingBoth = true
-                                        scope.launch {
-                                            val driveResult = driveManager.syncNotesWithDrive(context)
+                                    isSyncingBoth = true
+                                    scope.launch {
+                                        try {
                                             val supabaseResult = syncManager.syncNotes()
-                                            isSyncingBoth = false
+                                            val driveResult = if (driveManager.hasDrivePermission(context)) {
+                                                driveManager.syncNotesWithDrive(context)
+                                            } else null
 
                                             val msg = buildString {
-                                                if (driveResult.isSuccess) {
-                                                    appendLine("✓ Google Drive: Successfully backed up & synced ${driveResult.getOrNull()} notes.")
-                                                } else {
-                                                    appendLine("• Google Drive: ${driveResult.exceptionOrNull()?.message ?: "Check connection"}")
-                                                }
                                                 if (supabaseResult.isSuccess) {
                                                     appendLine("✓ Supabase: Synced ${supabaseResult.getOrNull()} notes.")
+                                                } else {
+                                                    appendLine("❌ Supabase: ${supabaseResult.exceptionOrNull()?.message ?: "Sync failed"}")
+                                                }
+                                                if (driveResult != null) {
+                                                    if (driveResult.isSuccess) {
+                                                        appendLine("✓ Google Drive: Synced ${driveResult.getOrNull()} notes.")
+                                                    } else {
+                                                        appendLine("• Google Drive: ${driveResult.exceptionOrNull()?.message ?: "Check connection"}")
+                                                    }
+                                                } else {
+                                                    appendLine("• Google Drive: Not linked (Notes still synced with Supabase).")
                                                 }
                                             }
                                             syncResultMessage = msg.trim()
                                             showSyncResultDialog = true
+                                        } finally {
+                                            isSyncingBoth = false
                                         }
                                     }
                                 },
@@ -660,60 +671,6 @@ fun MeScreen(
     }
 
 
-
-    // Dialog: Supabase Sync Result
-    if (showSyncResultDialog) {
-        AlertDialog(
-            onDismissRequest = { showSyncResultDialog = false },
-            title = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.CloudSync, contentDescription = null, tint = Color(0xFF00BCD4))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Sync Notes", color = Color.White, fontWeight = FontWeight.Bold)
-                }
-            },
-            text = {
-                when (val status = syncStatus) {
-                    is SupabaseSyncStatus.Syncing -> {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            CircularProgressIndicator(color = Color(0xFF00BCD4), modifier = Modifier.size(24.dp))
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Text("Synchronizing notes...", color = Color.LightGray)
-                        }
-                    }
-                    is SupabaseSyncStatus.Success -> {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                text = "Successfully synced ${status.syncedCount} notes!",
-                                color = Color(0xFF81C784),
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = "Your notes are backed up and up to date across all devices.",
-                                color = Color.LightGray,
-                                fontSize = 13.sp
-                            )
-                        }
-                    }
-                    is SupabaseSyncStatus.Error -> {
-                        Text(text = "Sync Failed: ${status.message}", color = Color(0xFFFF5252))
-                    }
-                    SupabaseSyncStatus.Unauthenticated -> {
-                        Text(text = "Please sign in to sync your notes across devices.", color = Color(0xFFFF5252))
-                    }
-                    SupabaseSyncStatus.Idle -> {
-                        Text(text = "Ready to sync notes.", color = Color.LightGray)
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showSyncResultDialog = false }) {
-                    Text("OK", color = GraphiteOrange)
-                }
-            },
-            containerColor = GraphiteSurfaceVariant
-        )
-    }
 
     // Dialogs
     if (showAboutDialog) {

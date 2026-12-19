@@ -7,6 +7,8 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 
 sealed interface SupabaseSyncStatus {
@@ -25,6 +27,7 @@ class SupabaseSyncManager(
 ) {
 
     private val syncScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + ioDispatcher)
+    private val syncMutex = Mutex()
     private var autoSyncJob: kotlinx.coroutines.Job? = null
 
     private val _syncStatus = MutableStateFlow<SupabaseSyncStatus>(SupabaseSyncStatus.Idle)
@@ -66,10 +69,20 @@ class SupabaseSyncManager(
      * 6. Completely isolated from Google Drive: NEVER invokes Google Drive API or creates Drive files.
      */
     suspend fun syncNotes(): Result<Int> = withContext(ioDispatcher) {
+        syncMutex.withLock {
+        if (!authManager.hasVerifiedGoTrueSession()) {
+            try {
+                val app = com.graphite.app.GraphiteApplication.instance
+                if (app.isGoogleAccountManagerInitialized) {
+                    app.googleAccountManager.ensureAuthenticatedWithSupabase(app)
+                }
+            } catch (_: Throwable) {}
+        }
+
         val freshSessionResult = authManager.getFreshSession()
         if (freshSessionResult.isFailure && !authManager.isAuthenticated()) {
             _syncStatus.value = SupabaseSyncStatus.Unauthenticated
-            return@withContext Result.failure(
+            return@withLock Result.failure(
                 SecurityException("Authentication required: Please sign in to sync notes with Supabase.")
             )
         }
@@ -86,19 +99,22 @@ class SupabaseSyncManager(
             if (remoteNotesResult.isFailure) {
                 val ex = remoteNotesResult.exceptionOrNull()
                 _syncStatus.value = SupabaseSyncStatus.Error(ex?.message ?: "Failed to fetch remote notes")
-                return@withContext Result.failure(ex ?: Exception("Fetch failed"))
+                return@withLock Result.failure(ex ?: Exception("Fetch failed"))
             }
 
             val rawRemoteNotes = remoteNotesResult.getOrThrow()
 
             // 1A. Reconcile folders from Supabase registry note
             val foldersRegistryCandidates = rawRemoteNotes.filter {
-                it.id == foldersRegistryId ||
-                it.id == "graphite_folders_registry" ||
-                it.title == "__GRAPHITE_FOLDERS__"
+                !it.isDeleted && (
+                    it.id == foldersRegistryId ||
+                    it.id == "graphite_folders_registry" ||
+                    it.title == "__GRAPHITE_FOLDERS__"
+                )
             }
-            val foldersRegistryNote = foldersRegistryCandidates.maxByOrNull { it.updatedAtMillis }
-            if (foldersRegistryNote != null) {
+            var folderRegistryParsedCleanly = true
+            val targetSyncUserId = graphiteRepository.getActiveUserId() ?: activeUid
+            for (foldersRegistryNote in foldersRegistryCandidates.sortedBy { it.updatedAtMillis }) {
                 try {
                     val line = foldersRegistryNote.previewLines.find { it.contains("[GRAPHITE_FOLDERS_START]") }
                     val rawJson = line?.substringAfter("[GRAPHITE_FOLDERS_START]")?.substringBefore("[GRAPHITE_FOLDERS_END]")
@@ -109,19 +125,22 @@ class SupabaseSyncManager(
                         for (i in 0 until arr.length()) {
                             remoteFolders.add(graphiteRepository.folderFromJson(arr.getJSONObject(i)))
                         }
-                        graphiteRepository.reconcileRemoteFolders(remoteFolders, targetUserId = graphiteRepository.getActiveUserId())
+                        graphiteRepository.reconcileRemoteFolders(remoteFolders, targetUserId = targetSyncUserId)
                     }
                 } catch (e: Exception) {
+                    folderRegistryParsedCleanly = false
                     android.util.Log.e("SupabaseSyncManager", "Failed to deserialize folders registry: ${e.message}", e)
                 }
             }
 
-            // Clean up any old duplicate or non-UUID registry notes from Supabase
-            for (dup in foldersRegistryCandidates) {
-                if (dup.id != foldersRegistryId) {
-                    try {
-                        notesRepository.deleteNote(dup.id)
-                    } catch (_: Exception) {}
+            // Clean up any legacy non-UUID or duplicate registry notes from Supabase only after merging them cleanly
+            if (folderRegistryParsedCleanly) {
+                for (dup in foldersRegistryCandidates) {
+                    if (dup.id != foldersRegistryId) {
+                        try {
+                            notesRepository.deleteNote(dup.id)
+                        } catch (_: Exception) {}
+                    }
                 }
             }
 
@@ -131,30 +150,7 @@ class SupabaseSyncManager(
                 it.title != "__GRAPHITE_FOLDERS__"
             }
 
-            // Detect and purge any cloud duplicate ghost notes with identical titles
-            val duplicateRemoteIdsToPurge = mutableListOf<String>()
-            val remoteGrouped = remoteNotes.filter { !it.isDeleted }.groupBy { it.title.trim().lowercase() }
-            for ((_, group) in remoteGrouped) {
-                if (group.size > 1) {
-                    val best = group.maxWithOrNull(
-                        compareBy<NotebookItem> { !it.filePath.isNullOrBlank() }
-                            .thenBy { it.initialStrokes.isNotEmpty() }
-                            .thenBy { it.updatedAtMillis }
-                    ) ?: group.first()
-                    for (dup in group) {
-                        if (dup.id != best.id) {
-                            duplicateRemoteIdsToPurge.add(dup.id)
-                        }
-                    }
-                }
-            }
-            for (dupId in duplicateRemoteIdsToPurge) {
-                try {
-                    notesRepository.deleteNote(dupId)
-                } catch (_: Exception) {}
-            }
-
-            val cleanRemoteNotes = remoteNotes.filter { it.id !in duplicateRemoteIdsToPurge }
+            val cleanRemoteNotes = remoteNotes
             val remoteMap = cleanRemoteNotes.associateBy { it.id }
 
             // 2. Identify local notes that are genuinely newer than remote or local-only (prevent resurrecting cloud tombstones)
@@ -167,7 +163,7 @@ class SupabaseSyncManager(
                     false // Never re-upload if cloud already has a deletion tombstone
                 } else {
                     local.updatedAtMillis > remote.updatedAtMillis ||
-                    (local.mimeType != null && remote.mimeType == null) ||
+                    (local.updatedAtMillis >= remote.updatedAtMillis && local.mimeType != null && remote.mimeType == null) ||
                     (local.folderId != remote.folderId && local.updatedAtMillis >= remote.updatedAtMillis)
                 }
             }
@@ -178,25 +174,30 @@ class SupabaseSyncManager(
                 notesRepository.upsertNotes(pendingLocalNotesToUpload).getOrThrow()
             }
 
-            // 3A. Upload latest local folders registry note to Supabase
+            // 3A. Upload latest local folders registry note to Supabase only when needed and safe
             val localFolders = graphiteRepository.getAllFoldersForActiveUser(includeDeleted = true)
-            if (localFolders.isNotEmpty()) {
-                val fArr = JSONArray()
-                for (f in localFolders) {
-                    fArr.put(graphiteRepository.folderToJson(f))
-                }
-                val registryNote = NotebookItem(
-                    id = foldersRegistryId,
-                    userId = activeUid,
-                    title = "__GRAPHITE_FOLDERS__",
-                    folderId = "system",
-                    previewLines = listOf("[GRAPHITE_FOLDERS_START]$fArr[GRAPHITE_FOLDERS_END]"),
-                    updatedAtMillis = System.currentTimeMillis()
-                )
-                val upsertResult = notesRepository.upsertNotes(listOf(registryNote))
-                if (upsertResult.isFailure) {
-                    val err = upsertResult.exceptionOrNull()
-                    android.util.Log.e("SupabaseSyncManager", "Failed to upsert folder registry note: ${err?.message}", err)
+            if (folderRegistryParsedCleanly && localFolders.isNotEmpty()) {
+                val maxLocalFolderUpdate = localFolders.maxOfOrNull { it.updatedAtMillis } ?: 0L
+                val existingCloudRegistry = foldersRegistryCandidates.firstOrNull { it.id == foldersRegistryId }
+                val needsFolderUpload = existingCloudRegistry == null || maxLocalFolderUpdate > existingCloudRegistry.updatedAtMillis
+                if (needsFolderUpload) {
+                    val fArr = JSONArray()
+                    for (f in localFolders) {
+                        fArr.put(graphiteRepository.folderToJson(f))
+                    }
+                    val registryNote = NotebookItem(
+                        id = foldersRegistryId,
+                        userId = activeUid,
+                        title = "__GRAPHITE_FOLDERS__",
+                        folderId = "system",
+                        previewLines = listOf("[GRAPHITE_FOLDERS_START]$fArr[GRAPHITE_FOLDERS_END]"),
+                        updatedAtMillis = maxOf(maxLocalFolderUpdate, System.currentTimeMillis())
+                    )
+                    val upsertResult = notesRepository.upsertNotes(listOf(registryNote))
+                    if (upsertResult.isFailure) {
+                        val err = upsertResult.exceptionOrNull()
+                        android.util.Log.e("SupabaseSyncManager", "Failed to upsert folder registry note: ${err?.message}", err)
+                    }
                 }
             }
 
@@ -211,6 +212,7 @@ class SupabaseSyncManager(
             val msg = t.message ?: "Failed to sync notes with Supabase"
             _syncStatus.value = SupabaseSyncStatus.Error(msg)
             Result.failure(if (t is Exception) t else RuntimeException(msg, t))
+        }
         }
     }
 
