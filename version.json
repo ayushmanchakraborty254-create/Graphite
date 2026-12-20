@@ -1,8 +1,8 @@
 {
-  "versionCode": 132,
+  "versionCode": 134,
   "versionName": "1.0.0",
-  "commitSha": "1315472",
-  "commitMessage": "Rebuild Graphite Web (graphite.sh landing + OneNote-style /app studio)",
-  "buildDate": "2026-12-19 10:48 UTC",
+  "commitSha": "fce7ae7",
+  "commitMessage": "Fix folder/trash/bookshelf toolbar controls and thumbnail overlay tap propagation",
+  "buildDate": "2026-12-20 04:41 UTC",
   "downloadUrl": "https://github.com/ayushmanchakraborty254-create/Graphite/releases/download/latest/Graphite-v1.0.0.apk"
 }
