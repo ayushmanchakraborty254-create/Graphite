@@ -1559,11 +1559,65 @@ fun NoteshelfScreen(
                 }
             }
 
+            val renderUtilityControls: @Composable () -> Unit = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "↓ ${currentSortOption.substringBefore(" ")}",
+                        color = Color.Gray,
+                        fontSize = 11.sp,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .clickable { moreMenuExpanded = true }
+                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                    )
+                    IconButton(
+                        onClick = { isListView = !isListView },
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isListView) Icons.Default.GridView else Icons.Default.ViewList,
+                            contentDescription = "Toggle View",
+                            tint = Color.LightGray,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            if (isSelectionMode) {
+                                selectedNotebookIds = emptySet()
+                                selectedFolderIds = emptySet()
+                            } else {
+                                val firstNoteId = sortedNotebooks.firstOrNull()?.id
+                                if (firstNoteId != null) {
+                                    selectedNotebookIds = setOf(firstNoteId)
+                                } else {
+                                    val firstFolderId = foldersToShow.firstOrNull()?.id
+                                    if (firstFolderId != null) {
+                                        selectedFolderIds = setOf(firstFolderId)
+                                    }
+                                }
+                            }
+                        },
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CheckCircleOutline,
+                            contentDescription = "Selection Mode",
+                            tint = if (isSelectionMode) GraphiteOrange else Color.LightGray,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+
             if (selectedCategory == "Trash") {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(bottom = 12.dp)
+                        .padding(bottom = 8.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .background(Color(0xFF211515))
                         .padding(horizontal = 14.dp, vertical = 10.dp),
@@ -1581,6 +1635,20 @@ fun NoteshelfScreen(
                     ) {
                         Text("Empty Trash", color = Color.White, fontSize = 12.sp)
                     }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "${sortedNotebooks.size} ${if (sortedNotebooks.size == 1) "item" else "items"} in Trash",
+                        color = Color.Gray,
+                        fontSize = 12.sp
+                    )
+                    renderUtilityControls()
                 }
             }
 
@@ -1619,8 +1687,8 @@ fun NoteshelfScreen(
                     }
                 }
 
-                // Filter / Category Chips Row matching Image 1
-                if (selectedCategory != "Trash") {
+                // Filter / Category Chips Row & Folder Bar (matching controls in root, folders, subfolders & trash)
+                if (selectedCategory != "Trash" && selectedCategory != "Templates") {
                     if (isInsideFolder && activeFolder != null) {
                         val parentFolder = if (activeFolder.parentId != null) {
                             folders.find { it.id == activeFolder.parentId }
@@ -1631,7 +1699,7 @@ fun NoteshelfScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(bottom = 12.dp)
+                                .padding(bottom = 8.dp)
                                 .onGloballyPositioned { coords ->
                                     backToParentBounds = coords.boundsInRoot()
                                 }
@@ -1647,6 +1715,7 @@ fun NoteshelfScreen(
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier
+                                    .weight(1f, fill = false)
                                     .clip(RoundedCornerShape(6.dp))
                                     .clickable { selectedCategory = backTargetCategory }
                                     .padding(4.dp)
@@ -1658,7 +1727,14 @@ fun NoteshelfScreen(
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text(backButtonLabel, color = GraphiteOrange, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    text = backButtonLabel,
+                                    color = GraphiteOrange,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
 
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1683,6 +1759,60 @@ fun NoteshelfScreen(
                                     Icon(Icons.Default.Settings, contentDescription = "Folder Settings", tint = Color.LightGray, modifier = Modifier.size(18.dp))
                                 }
                             }
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                if (hasActiveSession) {
+                                    FilterChip(
+                                        selected = showFoldersOnNotesScreen,
+                                        onClick = {
+                                            showFoldersOnNotesScreen = !showFoldersOnNotesScreen
+                                            sortPrefs.edit().putBoolean("show_folders_on_screen", showFoldersOnNotesScreen).apply()
+                                            Toast.makeText(
+                                                context,
+                                                if (showFoldersOnNotesScreen) "Subfolders shown" else "Subfolders hidden",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        },
+                                        label = {
+                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                Icon(
+                                                    imageVector = if (showFoldersOnNotesScreen) Icons.Default.Folder else Icons.Default.FolderOff,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                                Text(if (showFoldersOnNotesScreen) "Subfolders" else "Subfolders: Off", fontSize = 12.sp)
+                                            }
+                                        },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = Color(0xFF263238),
+                                            selectedLabelColor = Color(0xFF64B5F6),
+                                            selectedLeadingIconColor = Color(0xFF64B5F6),
+                                            containerColor = Color(0xFF1E1E1E),
+                                            labelColor = Color.Gray
+                                        ),
+                                        border = BorderStroke(1.dp, if (showFoldersOnNotesScreen) Color(0xFF1976D2) else Color(0xFF333333)),
+                                        shape = RoundedCornerShape(16.dp)
+                                    )
+                                }
+                                Text(
+                                    text = "${sortedNotebooks.size} ${if (sortedNotebooks.size == 1) "file" else "files"}",
+                                    color = Color.Gray,
+                                    fontSize = 12.sp
+                                )
+                            }
+
+                            renderUtilityControls()
                         }
                     } else {
                         Row(
@@ -1759,45 +1889,7 @@ fun NoteshelfScreen(
                                 }
                             }
 
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(
-                                    text = "↓ ${currentSortOption.substringBefore(" ")}",
-                                    color = Color.Gray,
-                                    fontSize = 11.sp,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(4.dp))
-                                        .clickable { moreMenuExpanded = true }
-                                        .padding(horizontal = 4.dp, vertical = 2.dp)
-                                )
-                                IconButton(
-                                    onClick = { isListView = !isListView },
-                                    modifier = Modifier.size(28.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = if (isListView) Icons.Default.GridView else Icons.Default.ViewList,
-                                        contentDescription = "Toggle View",
-                                        tint = Color.LightGray,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                                IconButton(
-                                    onClick = {
-                                        selectedNotebookIds = if (selectedNotebookIds.isEmpty()) {
-                                            setOfNotNull(sortedNotebooks.firstOrNull()?.id)
-                                        } else {
-                                            emptySet()
-                                        }
-                                    },
-                                    modifier = Modifier.size(28.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.CheckCircleOutline,
-                                        contentDescription = "Selection Mode",
-                                        tint = if (selectedNotebookIds.isNotEmpty()) GraphiteOrange else Color.LightGray,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            }
+                            renderUtilityControls()
                         }
                     }
                 }
@@ -2005,9 +2097,13 @@ fun NoteshelfScreen(
                                     isSelectionMode = isSelectionMode,
                                     isHoveredForDrop = (hoveredFolderId == folder.id),
                                     onClick = {
-                                        selectedCategory = folder.id
-                                        selectedNotebookIds = emptySet()
-                                        selectedFolderIds = emptySet()
+                                        if (isSelectionMode) {
+                                            toggleFolderSelection(folder.id)
+                                        } else {
+                                            selectedCategory = folder.id
+                                            selectedNotebookIds = emptySet()
+                                            selectedFolderIds = emptySet()
+                                        }
                                     },
                                     onLongClick = {
                                         toggleFolderSelection(folder.id)
@@ -3812,6 +3908,7 @@ private fun Modifier.notebookTapDragModifier(
     return this.pointerInput(key) {
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false)
+            if (down.isConsumed) return@awaitEachGesture
             val startPos = down.position
             val touchSlop = viewConfiguration.touchSlop
 
@@ -3827,12 +3924,16 @@ private fun Modifier.notebookTapDragModifier(
                         val change = event.changes.firstOrNull { it.id == pointerId } ?: break
 
                         if (!change.pressed) {
-                            // Lifted before timeout -> Tap!
+                            // Lifted before timeout -> Tap! Respect child overlay consumption (Star, Upload, Menu, Title).
                             val distance = (change.position - startPos).getDistance()
-                            if (distance <= touchSlop) {
+                            if (distance <= touchSlop && !down.isConsumed && !change.isConsumed) {
                                 change.consume()
                                 currentOnClick()
                             }
+                            return@withTimeout
+                        }
+
+                        if (change.isConsumed) {
                             return@withTimeout
                         }
 
@@ -4282,20 +4383,15 @@ private fun NotebookThumbnailCard(
                     }
                 }
 
-                // Quick Star Icon on bottom-left - High-contrast elevated circular button
-                Box(
+                // Quick Star Icon on bottom-left - IconButton consumes tap so card click never fires
+                IconButton(
+                    onClick = onToggleStar,
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .padding(4.dp)
                         .size(32.dp)
                         .clip(CircleShape)
                         .background(Color.Black.copy(alpha = 0.55f))
-                        .pointerInput(notebook.id) {
-                            detectTapGestures {
-                                onToggleStar()
-                            }
-                        },
-                    contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = if (notebook.isStarred) Icons.Default.Star else Icons.Default.StarBorder,
@@ -4732,22 +4828,28 @@ private fun NotebookListRow(
             Spacer(modifier = Modifier.width(4.dp))
         }
 
-        Box(
-            modifier = Modifier
-                .size(36.dp)
-                .clip(CircleShape)
-                .pointerInput(notebook.id) {
-                    detectTapGestures {
-                        onToggleStar()
-                    }
-                },
-            contentAlignment = Alignment.Center
+        IconButton(
+            onClick = onToggleStar,
+            modifier = Modifier.size(34.dp)
         ) {
             Icon(
                 imageVector = if (notebook.isStarred) Icons.Default.Star else Icons.Default.StarBorder,
                 contentDescription = "Star Note",
                 tint = if (notebook.isStarred) Color(0xFFFFD54F) else Color.Gray,
                 modifier = Modifier.size(20.dp)
+            )
+        }
+
+        val isRowUploaded = notebook.isUploadedToDrive || !notebook.driveFileId.isNullOrBlank()
+        IconButton(
+            onClick = onUploadToDrive,
+            modifier = Modifier.size(32.dp)
+        ) {
+            Icon(
+                imageVector = if (isRowUploaded) Icons.Default.CloudDone else Icons.Default.CloudUpload,
+                contentDescription = if (isRowUploaded) "Backed up to Drive" else "Upload to Google Drive",
+                tint = if (isRowUploaded) Color(0xFF4CAF50) else Color.Gray,
+                modifier = Modifier.size(18.dp)
             )
         }
 

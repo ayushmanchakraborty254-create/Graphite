@@ -997,12 +997,62 @@ fun BookshelfScreen(
                     "${filteredBooks.size} Books"
             }
 
-            Text(
-                text = itemsCountText,
-                color = Color(0xFF757575),
-                fontSize = 13.sp,
-                modifier = Modifier.padding(top = 16.dp, bottom = 8.dp)
-            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 12.dp, bottom = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = itemsCountText,
+                    color = Color(0xFF757575),
+                    fontSize = 13.sp
+                )
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "↓ ${currentSortOption.substringBefore(" ")}",
+                        color = Color.Gray,
+                        fontSize = 11.sp,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .clickable { sortMenuExpanded = true }
+                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                    )
+                    IconButton(
+                        onClick = { isGridView = !isGridView },
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isGridView) Icons.Default.ViewList else Icons.Default.GridView,
+                            contentDescription = "Toggle View",
+                            tint = Color.LightGray,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            selectedBookIds = if (selectedBookIds.isNotEmpty()) {
+                                emptySet()
+                            } else {
+                                setOfNotNull(filteredBooks.firstOrNull()?.id)
+                            }
+                        },
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CheckCircleOutline,
+                            contentDescription = "Selection Mode",
+                            tint = if (selectedBookIds.isNotEmpty()) GraphiteOrange else Color.LightGray,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
 
             // Bookshelf List or Grid
             if (filteredBooks.isEmpty() && visibleSubfolders.isEmpty()) {
@@ -1967,6 +2017,7 @@ private fun Modifier.bookshelfTapModifier(
 ): Modifier = this.pointerInput(key) {
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = false)
+        if (down.isConsumed) return@awaitEachGesture
         val startPos = down.position
         val touchSlop = viewConfiguration.touchSlop
         val longPressTimeout = 400L
@@ -1986,6 +2037,10 @@ private fun Modifier.bookshelfTapModifier(
                             change.consume()
                             onClick()
                         }
+                        return@withTimeout
+                    }
+
+                    if (change.isConsumed) {
                         return@withTimeout
                     }
 
